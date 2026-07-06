@@ -1,0 +1,2 @@
+<taf-app:container:ghcr.io/taffish/dorado:2.0.1-r1$@[docker/podman: --platform linux/amd64]>
+dorado ::*ARGV*::
