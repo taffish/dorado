@@ -4,12 +4,10 @@ set -eu
 mode="${1:-all}"
 
 run_help() {
-    dorado --help >/tmp/taf-dorado-help.txt 2>&1
-    grep -F "basecaller" /tmp/taf-dorado-help.txt >/dev/null
-    grep -F "download" /tmp/taf-dorado-help.txt >/dev/null
-    dorado basecaller --help 2>&1 | grep -F -- "--device" >/dev/null
-    dorado download --help 2>&1 | grep -F -- "--model" >/dev/null
-    dorado trim --help 2>&1 | grep -F "Usage" >/dev/null
+    dorado trim --help 2>&1 | grep -F -- "--sequencing-kit" >/dev/null
+    dorado aligner --help 2>&1 | grep -F -- "--mm2-opts" >/dev/null
+    dorado summary --help 2>&1 | grep -F -- "--recursive" >/dev/null
+    dorado demux --help 2>&1 | grep -F -- "--kit-name" >/dev/null
 }
 
 run_trim() {

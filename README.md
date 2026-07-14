@@ -7,20 +7,27 @@ Package identity:
 - name: `dorado`
 - command: `taf-dorado`
 - kind: `tool`
-- TAFFISH version: `2.0.1-r1`
+- TAFFISH version: `2.1.0-r1`
 - TAFFISH app license: Apache-2.0
-- upstream release: `nanoporetech/dorado` `v2.0.1`
-- runtime version: `2.0.1+bf630305`
-- container image: `ghcr.io/taffish/dorado:2.0.1-r1`
+- upstream release: `nanoporetech/dorado` `v2.1.0`
+- runtime version: `2.1.0+48ab35d`
+- container image: `ghcr.io/taffish/dorado:2.1.0-r1`
 - native platform: `linux/amd64`
 - default upstream command: `dorado`
 
 ## What This App Packages
 
-This app packages Dorado v2.0.1 from the official Oxford Nanopore
-`dorado-2.0.1-linux-x64.tar.gz` binary archive. Dorado is a high-performance
+This app packages Dorado v2.1.0 from the official Oxford Nanopore
+`dorado-2.1.0-linux-x64.tar.gz` binary archive. Dorado is a high-performance
 analysis engine for Oxford Nanopore reads, including basecalling and related
 read-processing commands.
+
+Upstream 2.1.0 improves v6.0 HAC performance on Blackwell GPUs, v5.0+ SUP
+performance for short reads, and CPU efficiency during read splitting. It adds
+initial `smallvar` gVCF output, hemizygous-region calling, additional supported
+minimap2 options, expanded dual-barcode arrangements, and several variant-call
+fixes. The update does not add an external interpreter or helper executable to
+the official binary runtime.
 
 The TAFFISH wrapper is intentionally thin:
 
@@ -101,6 +108,21 @@ taf-dorado dorado demux --kit-name SQK-NBD114-24 --output-dir demux calls.bam
 taf-dorado dorado trim reads.fastq --sequencing-kit SQK-LSK114 --emit-fastq > trimmed.fastq
 ```
 
+Run `smallvar` with the new gVCF output mode:
+
+```sh
+taf-dorado dorado smallvar \
+  aligned.bam \
+  reference.fa \
+  --models-directory dorado-models \
+  --gvcf \
+  --output-dir smallvar-out
+```
+
+Dorado 2.1.0 also adds `--hemizygous-regions` for regions where haploid calls
+are expected. `smallvar` still requires compatible Dorado-aligned data and a
+compatible model; this app does not hide those scientific input requirements.
+
 ## Models and Data
 
 Models are intentionally not baked into the image. Dorado can automatically
@@ -121,7 +143,10 @@ auditable.
 The packaged image is native `linux/amd64`. `src/main.taf` asks Docker and
 Podman to run the image as `linux/amd64`, so Apple Silicon and other arm64 hosts
 use amd64 emulation when supported by the backend. This is not native Jetson or
-generic linux-arm64 support.
+generic linux-arm64 support. Upstream also publishes separate Linux arm64
+archives for Jetson Orin and for Jetson Thor/DGX Spark. Those distributions
+have hardware- and CUDA-specific support boundaries and are not treated as a
+generic arm64 image by this app.
 
 Dorado is optimized for NVIDIA GPUs. GPU use is optional from the TAFFISH app
 perspective because CPU mode and non-basecalling commands can run without GPU
@@ -133,9 +158,24 @@ runtime option, for example `TAFFISH_DOCKER_RUN_ARGS="--gpus all"` for Docker.
 - `/opt/dorado/bin/dorado`: upstream Dorado executable.
 - `/opt/dorado/lib`: upstream runtime libraries bundled by the official archive.
 - `/opt/dorado/share/doc/dorado/source.txt`: TAFFISH packaging source note.
-- `/opt/dorado/share/licenses/dorado/`: upstream license notice when present in
-  the official archive.
+- `/opt/dorado/share/licenses/dorado/`: complete ONT license fetched from the
+  exact source commit, the TAFFISH source notice, and retained
+  intervaltree/kadayashi-klib license notices.
 - `/opt/dorado/share/testdata/dorado-smoke.sh`: TAFFISH smoke helper.
+
+The official archive is `3,466,619,687` bytes. Upstream does not publish a
+stable SHA256 value in the GitHub release metadata; TAFFISH therefore records
+and verifies SHA256
+`55f3bd0c45cf64690c43f9677403f69c4da9a88d00876473e75d648b797eacdb`
+from the exact official download. The Dockerfile also records the source tag
+URL and tag commit `48ab35d456dab9b08318c7413fd993ecee523a88`. The image
+carries the upstream license and a source-location notice.
+
+The official archive bundles libtorch, CUDA, cuDNN, and related runtime
+components. TAFFISH preserves these files for Dorado's supported CPU/GPU
+feature surface and does not relicense them; their applicable vendor terms
+remain separate from both the TAFFISH Apache-2.0 packaging license and the ONT
+license for Dorado itself.
 
 The Dockerfile preserves the official runtime layout, removes obvious
 non-runtime cache artifacts such as static archives and Python bytecode,
@@ -149,8 +189,10 @@ surface.
 The smoke checks cover:
 
 - `dorado` executable existence.
-- runtime version `2.0.1+bf630305`.
+- runtime version `2.1.0+48ab35d`.
+- complete ONT license presence and its stable Research Purposes marker.
 - top-level help and key subcommand help.
+- Dorado 2.1.0 `smallvar --gvcf` and `--hemizygous-regions` option surfaces.
 - model downloader help without downloading any model.
 - a tiny offline `dorado trim --sequencing-kit ... --emit-fastq` path on a synthetic FASTQ file.
 - a tiny offline `dorado aligner` FASTA/FASTQ path.
@@ -165,7 +207,10 @@ accuracy on real sequencing data.
 TAFFISH app packaging is Apache-2.0.
 
 Upstream Dorado is distributed under the Oxford Nanopore Technologies PLC Public
-License, v1.0. The official upstream repository is:
+License, v1.0. Its grant is limited to the license-defined `Research Purposes`;
+it is not a general permissive software license. Users and redistributors
+should review the complete upstream terms before use or distribution. The
+official upstream repository is:
 
 <https://github.com/nanoporetech/dorado>
 
