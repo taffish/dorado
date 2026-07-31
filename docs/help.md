@@ -1,9 +1,9 @@
-dorado 2.1.0-r1
+dorado 2.1.1-r1
 
 Purpose:
   Oxford Nanopore Dorado analysis engine and basecaller. This app packages
-  Dorado v2.1.0 from the official linux-x64 binary archive. Runtime reports
-  version 2.1.0+48ab35d.
+  Dorado v2.1.1 from the official linux-x64 binary archive. Runtime reports
+  version 2.1.1+d66c17c.
 
 Usage:
   taf-dorado --help
@@ -42,8 +42,11 @@ Models:
   Models are not baked into this TAFFISH image. Dorado can auto-download
   models when network is available, but reproducible runs should download
   a model explicitly with dorado download and then use the local model path.
-  Dorado 2.1.0 adds smallvar gVCF output via --gvcf and haploid-call regions
-  via --hemizygous-regions. Both still require compatible input and models.
+  The Dorado 2.1 series includes smallvar gVCF output via --gvcf and
+  haploid-call regions via --hemizygous-regions. Version 2.1.1 fixes
+  missing ALT alleles and incorrect genotypes in an edge case. These paths
+  still require compatible input and models.
+  The image includes curl for Dorado's model-downloader fallback.
 
 GPU and CPU:
   Dorado is optimized for NVIDIA GPUs. CPU mode is available for some paths

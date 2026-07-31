@@ -7,27 +7,28 @@ Package identity:
 - name: `dorado`
 - command: `taf-dorado`
 - kind: `tool`
-- TAFFISH version: `2.1.0-r1`
+- TAFFISH version: `2.1.1-r1`
 - TAFFISH app license: Apache-2.0
-- upstream release: `nanoporetech/dorado` `v2.1.0`
-- runtime version: `2.1.0+48ab35d`
-- container image: `ghcr.io/taffish/dorado:2.1.0-r1`
+- upstream release: `nanoporetech/dorado` `v2.1.1`
+- runtime version: `2.1.1+d66c17c`
+- container image: `ghcr.io/taffish/dorado:2.1.1-r1`
 - native platform: `linux/amd64`
 - default upstream command: `dorado`
 
 ## What This App Packages
 
-This app packages Dorado v2.1.0 from the official Oxford Nanopore
-`dorado-2.1.0-linux-x64.tar.gz` binary archive. Dorado is a high-performance
+This app packages Dorado v2.1.1 from the official Oxford Nanopore
+`dorado-2.1.1-linux-x64.tar.gz` binary archive. Dorado is a high-performance
 analysis engine for Oxford Nanopore reads, including basecalling and related
 read-processing commands.
 
-Upstream 2.1.0 improves v6.0 HAC performance on Blackwell GPUs, v5.0+ SUP
-performance for short reads, and CPU efficiency during read splitting. It adds
-initial `smallvar` gVCF output, hemizygous-region calling, additional supported
-minimap2 options, expanded dual-barcode arrangements, and several variant-call
-fixes. The update does not add an external interpreter or helper executable to
-the official binary runtime.
+Upstream 2.1.1 is a bug-fix release after 2.1.0. It fixes minor
+non-determinism when v5.0.0-or-newer SUP models use variable chunk-size
+optimisation, and fixes a `smallvar` edge case that could emit variants with
+missing ALT alleles and incorrect genotypes. It does not add or remove public
+commands or change the upstream platform distributions. The source delta also
+updates the internal Koi implementation from 0.7.3 to 0.7.4 as part of these
+basecalling fixes; it remains embedded in the official Dorado distribution.
 
 The TAFFISH wrapper is intentionally thin:
 
@@ -119,9 +120,10 @@ taf-dorado dorado smallvar \
   --output-dir smallvar-out
 ```
 
-Dorado 2.1.0 also adds `--hemizygous-regions` for regions where haploid calls
-are expected. `smallvar` still requires compatible Dorado-aligned data and a
-compatible model; this app does not hide those scientific input requirements.
+The Dorado 2.1 series also provides `--hemizygous-regions` for regions where
+haploid calls are expected. `smallvar` still requires compatible
+Dorado-aligned data and a compatible model; this app does not hide those
+scientific input requirements.
 
 ## Models and Data
 
@@ -136,7 +138,9 @@ should prefer explicit model management:
 3. Keep the model directory visible to the selected container backend.
 
 This avoids hiding a network download inside a flow and makes model versions
-auditable.
+auditable. Dorado first uses its built-in download paths and can fall back to
+an external `curl` command; this image includes `curl` so that upstream fallback
+remains available.
 
 ## Platform and GPU Notes
 
@@ -157,18 +161,20 @@ runtime option, for example `TAFFISH_DOCKER_RUN_ARGS="--gpus all"` for Docker.
 
 - `/opt/dorado/bin/dorado`: upstream Dorado executable.
 - `/opt/dorado/lib`: upstream runtime libraries bundled by the official archive.
+- `/usr/bin/curl`: fallback downloader invoked by Dorado when built-in model
+  download paths fail.
 - `/opt/dorado/share/doc/dorado/source.txt`: TAFFISH packaging source note.
 - `/opt/dorado/share/licenses/dorado/`: complete ONT license fetched from the
   exact source commit, the TAFFISH source notice, and retained
   intervaltree/kadayashi-klib license notices.
 - `/opt/dorado/share/testdata/dorado-smoke.sh`: TAFFISH smoke helper.
 
-The official archive is `3,466,619,687` bytes. Upstream does not publish a
+The official archive is `3,466,618,042` bytes. Upstream does not publish a
 stable SHA256 value in the GitHub release metadata; TAFFISH therefore records
 and verifies SHA256
-`55f3bd0c45cf64690c43f9677403f69c4da9a88d00876473e75d648b797eacdb`
+`531f54e75cff0fde4ff73cf9600d28eb656de0ff235dca9e7a93656acdfc7409`
 from the exact official download. The Dockerfile also records the source tag
-URL and tag commit `48ab35d456dab9b08318c7413fd993ecee523a88`. The image
+URL and tag commit `d66c17c657a55eaa2a6e3b5551cc83fd0a4a28b5`. The image
 carries the upstream license and a source-location notice.
 
 The official archive bundles libtorch, CUDA, cuDNN, and related runtime
@@ -189,10 +195,11 @@ surface.
 The smoke checks cover:
 
 - `dorado` executable existence.
-- runtime version `2.1.0+48ab35d`.
+- runtime version `2.1.1+d66c17c`.
 - complete ONT license presence and its stable Research Purposes marker.
 - top-level help and key subcommand help.
-- Dorado 2.1.0 `smallvar --gvcf` and `--hemizygous-regions` option surfaces.
+- Dorado 2.1-series `smallvar --gvcf` and `--hemizygous-regions` option surfaces.
+- the external `curl` executable used by Dorado's model-download fallback.
 - model downloader help without downloading any model.
 - a tiny offline `dorado trim --sequencing-kit ... --emit-fastq` path on a synthetic FASTQ file.
 - a tiny offline `dorado aligner` FASTA/FASTQ path.
@@ -200,7 +207,10 @@ The smoke checks cover:
 
 Smoke deliberately does not download production models, run GPU basecalling, run
 large POD5 datasets, call variants, polish assemblies, or validate scientific
-accuracy on real sequencing data.
+accuracy on real sequencing data. The 2.1.1 SUP determinism and `smallvar`
+correctness fixes require compatible production models and dedicated datasets,
+so their scientific regressions remain upstream-validated rather than being
+recreated by this lightweight offline smoke.
 
 ## License and Citation
 
