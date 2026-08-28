@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" != "download" ]; then
+    if [ -e /models/dorado ]; then
+        if ! dorado-download-models \
+            --runtime-check \
+            --model-root /models/dorado; then
+            echo "dorado: refusing an invalid prepared model root at /models/dorado" >&2
+            exit 64
+        fi
+    fi
+    DORADO_CDN_URL_OVERRIDE="http://127.0.0.1/taffish-dorado-model-download-disabled"
+    export DORADO_CDN_URL_OVERRIDE
+fi
+
+exec /opt/dorado/bin/dorado "$@"

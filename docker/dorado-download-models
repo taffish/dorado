@@ -1,0 +1,1167 @@
+#!/usr/bin/python3
+"""Install selected Dorado models with verified, shared-safe semantics."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from typing import BinaryIO, Iterable, Sequence
+import zipfile
+
+
+APP_RELEASE = "2.1.2-r1"
+DORADO_VERSION = "2.1.2"
+DORADO_RUNTIME_VERSION = "2.1.2+8b8fc5d"
+CATALOG_PATH = Path("/opt/dorado/share/dorado/model-catalog.json")
+DEFAULT_MODEL_ROOT = Path(f"/model-install/{DORADO_VERSION}")
+INSTALL_MOUNT = Path("/model-install")
+DEFAULT_MIN_FREE_GB = 5.0
+ROOT_MANIFEST = "TAFFISH_MODEL_MANIFEST.json"
+ROOT_INVENTORY = "TAFFISH_MODEL_INVENTORY.tsv"
+ROOT_READY = "TAFFISH_MODEL_READY"
+CONTROL_DIR = ".taffish"
+LICENSE_STATUS = "license-not-established-local-import-only"
+LICENSE_BOUNDARY = (
+    "No authoritative model-resource terms were found that establish third-party "
+    "automatic acquisition or site sharing. TAFFISH performs no model download; "
+    "the caller must independently acquire each archive and confirm that this local "
+    "import and any intended site reuse are authorized under applicable ONT terms."
+)
+CATALOG_IDENTITY_SHA256 = "823110c79555352cd3dbebcae2cc4ff0c3b82c44442f4d861493266a6e00e796"
+MODEL_NAME_SET_SHA256 = "25033e36fbfdeba21d138ff19e60baf36edfb0d9647cb54450753824af368971"
+MODEL_ID = re.compile(r"^[A-Za-z0-9_.@+-]+$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+OFFICIAL_MODEL_PREFIX = "https://cdn.oxfordnanoportal.com/software/analysis/dorado/"
+RESOURCE_LICENSE = {
+    "archive_source": "official-ont-cdn",
+    "automatic_acquisition": "not-provided",
+    "separate_model_terms": "not-established-by-authoritative-source",
+    "site_reuse": "conditional-on-applicable-ont-authorization",
+    "software_license_is_not_asserted_to_cover_model_archives": True,
+    "taffish_acquisition": "authorized-local-archive-import-only",
+}
+
+
+class InstallError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    model_id: str
+    model_type: str
+    archive_sha256: str
+    url: str
+    expected_archive_bytes: int | None = None
+
+
+@dataclass
+class VerifiedArchive:
+    source_path: Path
+    handle: BinaryIO
+    archive_bytes: int
+    archive_sha256: str
+
+    def close(self) -> None:
+        self.handle.close()
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bytes_sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def require_safe_regular_or_absent(path: Path, description: str) -> None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InstallError(f"{description} must be a non-symlink regular file: {path}")
+
+
+def atomic_write(path: Path, content: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    require_safe_regular_or_absent(path, "metadata target")
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.tmp-", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
+        require_safe_regular_or_absent(path, "metadata target")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def json_bytes(value: object) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def load_catalog(path: Path = CATALOG_PATH) -> tuple[dict, dict[str, CatalogEntry]]:
+    try:
+        catalog = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise InstallError(f"unable to read packaged model catalog: {error}") from error
+    if catalog.get("schema") != "taffish.dorado.model-catalog.v1":
+        raise InstallError("packaged model catalog schema is not recognized")
+    if catalog.get("dorado_version") != DORADO_VERSION:
+        raise InstallError("packaged model catalog does not match Dorado 2.1.2")
+    if catalog.get("dorado_runtime_version") != DORADO_RUNTIME_VERSION:
+        raise InstallError("packaged model catalog runtime identity is inconsistent")
+    if catalog.get("app_release") != APP_RELEASE:
+        raise InstallError("packaged model catalog app release is inconsistent")
+    if catalog.get("catalog_identity_sha256") != CATALOG_IDENTITY_SHA256:
+        raise InstallError("packaged model catalog identity is inconsistent")
+    if catalog.get("model_name_set_sha256") != MODEL_NAME_SET_SHA256:
+        raise InstallError("packaged model catalog name-set identity is inconsistent")
+    if catalog.get("resource_license") != RESOURCE_LICENSE:
+        raise InstallError("packaged model catalog resource-license policy is inconsistent")
+    raw_models = catalog.get("models")
+    if not isinstance(raw_models, list):
+        raise InstallError("packaged model catalog models field is not a list")
+    entries: dict[str, CatalogEntry] = {}
+    normalized_models = []
+    for raw in raw_models:
+        try:
+            entry = CatalogEntry(
+                model_id=raw["id"],
+                model_type=raw["type"],
+                archive_sha256=raw["archive_sha256"],
+                url=raw["url"],
+                expected_archive_bytes=raw.get("expected_archive_bytes"),
+            )
+        except (KeyError, TypeError) as error:
+            raise InstallError(f"malformed packaged model catalog entry: {error}") from error
+        if not MODEL_ID.fullmatch(entry.model_id) or entry.model_id in {".", ".."}:
+            raise InstallError(f"unsafe packaged model ID: {entry.model_id}")
+        if not re.fullmatch(r"[a-z]+", entry.model_type):
+            raise InstallError(f"unsafe packaged model type: {entry.model_type}")
+        if not SHA256.fullmatch(entry.archive_sha256):
+            raise InstallError(f"invalid packaged archive SHA256: {entry.model_id}")
+        if entry.url != f"{OFFICIAL_MODEL_PREFIX}{entry.model_id}.zip":
+            raise InstallError(f"unexpected packaged model URL: {entry.model_id}")
+        if entry.expected_archive_bytes is not None and (
+            not isinstance(entry.expected_archive_bytes, int)
+            or entry.expected_archive_bytes <= 0
+        ):
+            raise InstallError(f"invalid packaged model size: {entry.model_id}")
+        if entry.model_id in entries:
+            raise InstallError(f"duplicate packaged model ID: {entry.model_id}")
+        entries[entry.model_id] = entry
+        normalized_models.append(
+            {
+                "archive_sha256": entry.archive_sha256,
+                "expected_archive_bytes": entry.expected_archive_bytes,
+                "id": entry.model_id,
+                "type": entry.model_type,
+                "url": entry.url,
+            }
+        )
+    if len(entries) != 153 or catalog.get("model_count") != 153:
+        raise InstallError("packaged model catalog count is inconsistent")
+    identity = hashlib.sha256(
+        json.dumps(
+            normalized_models,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    if identity != CATALOG_IDENTITY_SHA256:
+        raise InstallError("packaged model entries do not match the fixed catalog identity")
+    names = "\n".join(sorted(entries)) + "\n"
+    if hashlib.sha256(names.encode()).hexdigest() != MODEL_NAME_SET_SHA256:
+        raise InstallError("packaged model entries do not match the fixed name-set identity")
+    return catalog, entries
+
+
+def resolve_models(
+    requested: Sequence[str], entries: dict[str, CatalogEntry]
+) -> list[CatalogEntry]:
+    if not requested:
+        raise InstallError("at least one exact --model MODEL_ID is required")
+    if len(requested) != len(set(requested)):
+        raise InstallError("duplicate --model selectors are not accepted")
+    selected = []
+    for model_id in requested:
+        if model_id in {"all", "fast", "hac", "sup"} or any(
+            marker in model_id for marker in ("*", "?", "[", "]", ",", "@latest")
+        ):
+            raise InstallError(
+                f"selector is not an exact catalog member: {model_id}; "
+                "choose an ID from --list-models"
+            )
+        entry = entries.get(model_id)
+        if entry is None:
+            raise InstallError(
+                f"unknown Dorado {DORADO_VERSION} model: {model_id}; "
+                "choose an exact ID from --list-models"
+            )
+        selected.append(entry)
+    return selected
+
+
+def nearest_existing(path: Path) -> Path:
+    candidate = path
+    while not candidate.exists() and candidate != candidate.parent:
+        candidate = candidate.parent
+    if not candidate.exists():
+        raise InstallError(f"cannot determine free space for {path}")
+    return candidate
+
+
+def require_install_mount(root: Path) -> None:
+    if os.environ.get("TAFFISH_DORADO_MODEL_INSTALL_MOUNTED") != "1":
+        raise InstallError(
+            "refusing a non-persistent install: set "
+            "TAFFISH_DORADO_MODEL_INSTALL_ROOT on the host so the wrapper mounts "
+            "/model-install"
+        )
+    if root != INSTALL_MOUNT and INSTALL_MOUNT not in root.parents:
+        raise InstallError("installation --model-root must be inside /model-install")
+    if not INSTALL_MOUNT.is_dir() or not os.path.ismount(INSTALL_MOUNT):
+        raise InstallError(
+            "refusing a non-persistent install: /model-install is not a bind or volume mount"
+        )
+
+
+def require_separate_resource_paths(root: Path, archive_dir: Path | None) -> None:
+    if archive_dir is not None:
+        if archive_dir == Path("/"):
+            raise InstallError("--archive-dir must not be filesystem root")
+        if archive_dir == root or root in archive_dir.parents:
+            raise InstallError("--archive-dir must not be the prepared model root or inside it")
+
+
+def require_free_space(path: Path, minimum_gb: float, stage: str) -> None:
+    free = shutil.disk_usage(nearest_existing(path)).free
+    minimum = int(minimum_gb * 1024**3)
+    if free < minimum:
+        raise InstallError(
+            f"insufficient free space {stage}: require at least {minimum_gb:g} GiB "
+            f"remaining, found {free / 1024**3:.2f} GiB"
+        )
+
+
+def archive_for_entry(
+    entry: CatalogEntry, archive_dir: Path | None, snapshot_dir: Path
+) -> VerifiedArchive:
+    if archive_dir is None:
+        raise InstallError(
+            "installation is local-import only: supply --archive-dir containing "
+            f"an independently acquired {entry.model_id}.zip"
+        )
+    archive = archive_dir / f"{entry.model_id}.zip"
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        source_descriptor = os.open(archive, flags)
+    except OSError as error:
+        raise InstallError(f"offline archive is missing or unsafe: {archive}") from error
+    source = os.fdopen(source_descriptor, "rb")
+    snapshot: BinaryIO | None = None
+    try:
+        source_metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(source_metadata.st_mode):
+            raise InstallError(
+                f"offline archive must be a non-symlink regular file: {archive}"
+            )
+        snapshot = tempfile.TemporaryFile(mode="w+b", dir=snapshot_dir)
+        digest = hashlib.sha256()
+        copied = 0
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            snapshot.write(chunk)
+            digest.update(chunk)
+            copied += len(chunk)
+        snapshot.flush()
+        os.fsync(snapshot.fileno())
+        if copied != source_metadata.st_size:
+            raise InstallError(f"offline archive changed while being snapshotted: {archive}")
+        if entry.expected_archive_bytes is not None and copied != entry.expected_archive_bytes:
+            raise InstallError(f"offline archive size verification failed: {archive}")
+        archive_sha256 = digest.hexdigest()
+        if archive_sha256 != entry.archive_sha256:
+            raise InstallError(f"offline archive checksum verification failed: {archive}")
+        snapshot.seek(0)
+    except BaseException:
+        if snapshot is not None:
+            snapshot.close()
+        raise
+    finally:
+        source.close()
+    print(f"Using verified offline archive: {archive}")
+    return VerifiedArchive(
+        source_path=archive,
+        handle=snapshot,
+        archive_bytes=copied,
+        archive_sha256=archive_sha256,
+    )
+
+
+def zip_member_path(name: str, model_id: str) -> PurePosixPath:
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise InstallError(f"unsafe ZIP member: {name}")
+    if path.parts[0] != model_id:
+        raise InstallError(
+            f"archive member is outside the expected {model_id}/ tree: {name}"
+        )
+    return path
+
+
+def safe_extract_model(archive: VerifiedArchive, staging: Path, model_id: str) -> Path:
+    archive.handle.seek(0)
+    with zipfile.ZipFile(archive.handle) as bundle:
+        infos = bundle.infolist()
+        if not infos:
+            raise InstallError(f"model archive is empty: {archive.source_path}")
+        for info in infos:
+            member = zip_member_path(info.filename, model_id)
+            unix_mode = info.external_attr >> 16
+            if stat.S_ISLNK(unix_mode):
+                raise InstallError(f"archive symlinks are not accepted: {info.filename}")
+            destination = staging.joinpath(*member.parts)
+            if info.is_dir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(info) as source, destination.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+    model_root = staging / model_id
+    if not model_root.is_dir() or not any(path.is_file() for path in model_root.rglob("*")):
+        raise InstallError(f"archive did not produce a non-empty {model_id}/ tree")
+    return model_root
+
+
+def file_inventory(root: Path) -> list[dict]:
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise InstallError(f"installed model contains an unsupported symlink: {path}")
+        if path.is_file():
+            files.append(
+                {
+                    "path": path.relative_to(root).as_posix(),
+                    "sha256": sha256(path),
+                    "size": path.stat().st_size,
+                }
+            )
+    if not files:
+        raise InstallError(f"installed model has no regular files: {root}")
+    return files
+
+
+def shallow_file_inventory(root: Path) -> list[dict]:
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise InstallError(f"installed model contains an unsupported symlink: {path}")
+        if path.is_file():
+            files.append(
+                {
+                    "path": path.relative_to(root).as_posix(),
+                    "size": path.stat().st_size,
+                }
+            )
+    if not files:
+        raise InstallError(f"installed model has no regular files: {root}")
+    return files
+
+
+def set_shared_permissions(root: Path) -> None:
+    for current, directories, files in os.walk(root):
+        os.chmod(current, 0o755)
+        for name in directories:
+            path = Path(current) / name
+            if path.is_symlink():
+                raise InstallError(f"shared model contains a symlink: {path}")
+            os.chmod(path, 0o755)
+        for name in files:
+            path = Path(current) / name
+            if path.is_symlink():
+                raise InstallError(f"shared model contains a symlink: {path}")
+            os.chmod(path, 0o644)
+
+
+def verify_shared_permissions(root: Path) -> None:
+    for current, directories, files in os.walk(root):
+        current_path = Path(current)
+        if current_path.is_symlink() or stat.S_IMODE(current_path.lstat().st_mode) != 0o755:
+            raise InstallError(f"shared model directory mode must be 0755: {current_path}")
+        for name in directories:
+            path = current_path / name
+            if path.is_symlink() or stat.S_IMODE(path.lstat().st_mode) != 0o755:
+                raise InstallError(f"shared model directory mode must be 0755: {path}")
+        for name in files:
+            path = current_path / name
+            if path.is_symlink() or stat.S_IMODE(path.lstat().st_mode) != 0o644:
+                raise InstallError(f"shared model file mode must be 0644: {path}")
+
+
+def control_paths(root: Path, model_id: str) -> tuple[Path, Path]:
+    model_control = root / CONTROL_DIR / "models"
+    return model_control / f"{model_id}.json", model_control / f"{model_id}.ready"
+
+
+def require_real_directory(path: Path, description: str) -> bool:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise InstallError(f"{description} must be a non-symlink directory: {path}")
+    return True
+
+
+def require_control_layout(root: Path, create: bool = False) -> None:
+    if not require_real_directory(root, "model root"):
+        raise InstallError(f"model root is missing: {root}")
+    control = root / CONTROL_DIR
+    required = (control, control / "models")
+    optional = (control / "locks", control / "staging")
+    for path in required + optional:
+        exists = require_real_directory(path, "model control path")
+        if create and not exists:
+            try:
+                path.mkdir(mode=0o755)
+            except FileExistsError:
+                pass
+            if not require_real_directory(path, "model control path"):
+                raise InstallError(f"unable to create model control directory: {path}")
+    if create:
+        return
+    else:
+        for path in required:
+            if not require_real_directory(path, "model control path"):
+                raise InstallError(f"model control directory is missing: {path}")
+
+
+def require_safe_control_metadata(
+    root: Path, selected_model_ids: Sequence[str] = ()
+) -> None:
+    for name in (ROOT_MANIFEST, ROOT_INVENTORY, ROOT_READY):
+        require_safe_regular_or_absent(root / name, "root metadata")
+    model_control = root / CONTROL_DIR / "models"
+    for path in model_control.iterdir():
+        if path.name.endswith(".json"):
+            model_id = path.name[: -len(".json")]
+        elif path.name.endswith(".ready"):
+            model_id = path.name[: -len(".ready")]
+        else:
+            raise InstallError(f"unsupported model control entry: {path}")
+        if not MODEL_ID.fullmatch(model_id) or model_id in {".", ".."}:
+            raise InstallError(f"unsafe model control entry: {path}")
+        require_safe_regular_or_absent(path, "model metadata")
+    for model_id in selected_model_ids:
+        manifest_path, ready_path = control_paths(root, model_id)
+        require_safe_regular_or_absent(manifest_path, "model manifest")
+        require_safe_regular_or_absent(ready_path, "model ready marker")
+
+
+def require_clean_transaction_dir(root: Path) -> None:
+    staging = root / CONTROL_DIR / "staging"
+    leftovers = sorted(staging.iterdir())
+    if leftovers:
+        paths = ", ".join(str(path) for path in leftovers)
+        raise InstallError(
+            "unfinished Dorado model transaction data requires administrator review: "
+            f"{paths}; inspect any retained backup, recover it if needed, then remove "
+            "the listed transaction paths before retrying"
+        )
+
+
+def read_json(path: Path, description: str) -> dict:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise InstallError(f"unable to read {description} {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise InstallError(f"{description} is not a JSON object: {path}")
+    return value
+
+
+def verify_member(
+    root: Path,
+    model_id: str,
+    catalog: dict,
+    entries: dict[str, CatalogEntry],
+    thorough: bool = True,
+) -> dict:
+    entry = entries.get(model_id)
+    if entry is None:
+        raise InstallError(f"installed model is not in the packaged catalog: {model_id}")
+    manifest_path, ready_path = control_paths(root, model_id)
+    if (
+        manifest_path.is_symlink()
+        or ready_path.is_symlink()
+        or not manifest_path.is_file()
+        or not ready_path.is_file()
+    ):
+        raise InstallError(f"model readiness metadata is missing: {model_id}")
+    manifest = read_json(manifest_path, "model manifest")
+    if manifest.get("schema") != "taffish.dorado.model-member.v1":
+        raise InstallError(f"model manifest schema is not recognized: {model_id}")
+    if manifest.get("model_id") != model_id:
+        raise InstallError(f"model manifest identity mismatch: {model_id}")
+    ready = read_json(ready_path, "model ready marker")
+    if ready.get("schema") != "taffish.dorado.model-ready.v1":
+        raise InstallError(f"model ready schema is not recognized: {model_id}")
+    if ready.get("model_id") != model_id:
+        raise InstallError(f"model ready identity mismatch: {model_id}")
+    if ready.get("manifest_sha256") != sha256(manifest_path):
+        raise InstallError(f"model ready marker does not match its manifest: {model_id}")
+    expected_identity = {
+        "archive_sha256": entry.archive_sha256,
+        "catalog_identity_sha256": catalog["catalog_identity_sha256"],
+        "dorado_version": DORADO_VERSION,
+        "resource_acquisition": "authorized-local-archive-import",
+        "resource_authorization_confirmed_by_caller": True,
+        "resource_authorization_confirmation_required": True,
+        "license_status": LICENSE_STATUS,
+        "model_id": model_id,
+        "model_type": entry.model_type,
+        "permissions": "directories=0755 files=0644",
+        "schema": "taffish.dorado.model-member.v1",
+        "source_url": entry.url,
+    }
+    for field, expected in expected_identity.items():
+        if manifest.get(field) != expected:
+            raise InstallError(
+                f"model manifest {field} does not match the packaged catalog: {model_id}"
+            )
+    prepared_by_app = manifest.get("prepared_by_app_release")
+    if not isinstance(prepared_by_app, str) or not re.fullmatch(
+        rf"{re.escape(DORADO_VERSION)}-r[1-9][0-9]*", prepared_by_app
+    ):
+        raise InstallError(f"model manifest preparer app identity is invalid: {model_id}")
+    prepared_by_runtime = manifest.get("prepared_by_runtime_version")
+    if not isinstance(prepared_by_runtime, str) or not prepared_by_runtime.startswith(
+        f"{DORADO_VERSION}+"
+    ):
+        raise InstallError(f"model manifest preparer runtime identity is invalid: {model_id}")
+    if not isinstance(manifest.get("archive_bytes"), int) or manifest["archive_bytes"] <= 0:
+        raise InstallError(f"model manifest archive size is invalid: {model_id}")
+    if entry.expected_archive_bytes is not None and (
+        manifest["archive_bytes"] != entry.expected_archive_bytes
+    ):
+        raise InstallError(f"model manifest archive size mismatch: {model_id}")
+    model_root = root / model_id
+    if not model_root.is_dir() or model_root.is_symlink():
+        raise InstallError(f"model directory is missing or unsafe: {model_root}")
+    expected_files = manifest.get("files")
+    if not isinstance(expected_files, list) or not expected_files:
+        raise InstallError(f"model manifest has no positive file inventory: {model_id}")
+    if manifest.get("installed_files") != len(expected_files):
+        raise InstallError(f"model manifest file count is inconsistent: {model_id}")
+    expected_bytes = 0
+    expected_paths = []
+    for item in expected_files:
+        if not isinstance(item, dict):
+            raise InstallError(f"model manifest file entry is invalid: {model_id}")
+        path = item.get("path")
+        digest = item.get("sha256")
+        size = item.get("size")
+        if (
+            not isinstance(path, str)
+            or PurePosixPath(path).is_absolute()
+            or ".." in PurePosixPath(path).parts
+            or not SHA256.fullmatch(digest or "")
+            or not isinstance(size, int)
+            or size < 0
+        ):
+            raise InstallError(f"model manifest file entry is unsafe: {model_id}")
+        expected_paths.append(path)
+        expected_bytes += size
+    if expected_paths != sorted(expected_paths) or len(expected_paths) != len(set(expected_paths)):
+        raise InstallError(f"model manifest file paths are not unique and sorted: {model_id}")
+    if manifest.get("installed_bytes") != expected_bytes:
+        raise InstallError(f"model manifest byte count is inconsistent: {model_id}")
+    if thorough:
+        actual_files = file_inventory(model_root)
+        if actual_files != expected_files:
+            raise InstallError(f"installed model file inventory mismatch: {model_id}")
+    else:
+        expected_shallow = [
+            {"path": item["path"], "size": item["size"]} for item in expected_files
+        ]
+        if shallow_file_inventory(model_root) != expected_shallow:
+            raise InstallError(f"installed model file layout or size mismatch: {model_id}")
+    return manifest
+
+
+def build_member_manifest(
+    entry: CatalogEntry,
+    archive_bytes: int,
+    archive_sha256: str,
+    files: list[dict],
+    catalog: dict,
+) -> dict:
+    return {
+        "archive_bytes": archive_bytes,
+        "archive_sha256": archive_sha256,
+        "catalog_identity_sha256": catalog["catalog_identity_sha256"],
+        "dorado_version": DORADO_VERSION,
+        "files": files,
+        "installed_bytes": sum(item["size"] for item in files),
+        "installed_files": len(files),
+        "resource_acquisition": "authorized-local-archive-import",
+        "resource_authorization_confirmed_by_caller": True,
+        "resource_authorization_confirmation_required": True,
+        "license_status": LICENSE_STATUS,
+        "model_id": entry.model_id,
+        "model_type": entry.model_type,
+        "permissions": "directories=0755 files=0644",
+        "prepared_by_app_release": APP_RELEASE,
+        "prepared_by_runtime_version": DORADO_RUNTIME_VERSION,
+        "schema": "taffish.dorado.model-member.v1",
+        "source_url": entry.url,
+    }
+
+
+def write_member_metadata(root: Path, model_id: str, manifest: dict) -> None:
+    require_control_layout(root, create=True)
+    require_safe_control_metadata(root, (model_id,))
+    manifest_path, ready_path = control_paths(root, model_id)
+    manifest_content = json_bytes(manifest)
+    atomic_write(manifest_path, manifest_content)
+    atomic_write(
+        ready_path,
+        json_bytes(
+            {
+                "manifest_sha256": bytes_sha256(manifest_content),
+                "model_id": model_id,
+                "schema": "taffish.dorado.model-ready.v1",
+            }
+        ),
+    )
+
+
+def public_model_dirs(root: Path) -> list[str]:
+    metadata = {ROOT_MANIFEST, ROOT_INVENTORY, ROOT_READY, CONTROL_DIR}
+    entries = [path for path in root.iterdir() if path.name not in metadata]
+    unsafe = [path.name for path in entries if not path.is_dir() or path.is_symlink()]
+    if unsafe:
+        raise InstallError(
+            "prepared model root contains unsupported top-level entries: "
+            + ", ".join(sorted(unsafe))
+        )
+    return sorted(path.name for path in entries)
+
+
+def rebuild_root_metadata(
+    root: Path,
+    catalog: dict,
+    entries: dict[str, CatalogEntry],
+    thorough: bool = True,
+) -> dict:
+    require_control_layout(root, create=False)
+    require_safe_control_metadata(root)
+    model_control = root / CONTROL_DIR / "models"
+    model_ids = sorted(path.stem for path in model_control.glob("*.json"))
+    if not model_ids:
+        raise InstallError("prepared model root has no installed members")
+    if public_model_dirs(root) != model_ids:
+        raise InstallError(
+            "prepared model root contains an untracked, missing, or partial model directory"
+        )
+
+    members = [
+        verify_member(root, model_id, catalog, entries, thorough=thorough)
+        for model_id in model_ids
+    ]
+    root_ready = root / ROOT_READY
+    root_ready.unlink(missing_ok=True)
+    inventory_lines = ["model_id\tarchive_sha256\tinstalled_files\tinstalled_bytes"]
+    for member in members:
+        inventory_lines.append(
+            "\t".join(
+                (
+                    member["model_id"],
+                    member["archive_sha256"],
+                    str(member["installed_files"]),
+                    str(member["installed_bytes"]),
+                )
+            )
+        )
+    inventory_content = ("\n".join(inventory_lines) + "\n").encode()
+    manifest = {
+        "catalog_identity_sha256": catalog["catalog_identity_sha256"],
+        "dorado_version": DORADO_VERSION,
+        "license_boundary": LICENSE_BOUNDARY,
+        "license_status": LICENSE_STATUS,
+        "member_count": len(members),
+        "members": [member["model_id"] for member in members],
+        "prepared_by_app_release": APP_RELEASE,
+        "prepared_by_runtime_version": DORADO_RUNTIME_VERSION,
+        "resource_acquisition": "authorized-local-archive-import",
+        "resource_authorization_confirmed_by_caller": True,
+        "schema": "taffish.dorado.model-root.v1",
+    }
+    manifest_content = json_bytes(manifest)
+    atomic_write(root / ROOT_INVENTORY, inventory_content)
+    atomic_write(root / ROOT_MANIFEST, manifest_content)
+    atomic_write(
+        root_ready,
+        json_bytes(
+            {
+                "catalog_identity_sha256": catalog["catalog_identity_sha256"],
+                "inventory_sha256": bytes_sha256(inventory_content),
+                "manifest_sha256": bytes_sha256(manifest_content),
+                "schema": "taffish.dorado.model-root-ready.v1",
+            }
+        ),
+    )
+    set_shared_permissions(root)
+    return manifest
+
+
+def verify_root(
+    root: Path,
+    catalog: dict,
+    entries: dict[str, CatalogEntry],
+    thorough: bool = True,
+) -> dict:
+    if not root.is_dir() or root.is_symlink():
+        raise InstallError(f"model root is missing or unsafe: {root}")
+    manifest_path = root / ROOT_MANIFEST
+    inventory_path = root / ROOT_INVENTORY
+    ready_path = root / ROOT_READY
+    require_control_layout(root, create=False)
+    require_safe_control_metadata(root)
+    if not all(path.is_file() for path in (manifest_path, inventory_path, ready_path)):
+        raise InstallError(f"model root readiness metadata is incomplete: {root}")
+    manifest = read_json(manifest_path, "root manifest")
+    ready = read_json(ready_path, "root ready marker")
+    if manifest.get("schema") != "taffish.dorado.model-root.v1":
+        raise InstallError("model root manifest schema is not recognized")
+    if manifest.get("dorado_version") != DORADO_VERSION:
+        raise InstallError("model root was prepared for a different Dorado version")
+    if manifest.get("catalog_identity_sha256") != catalog["catalog_identity_sha256"]:
+        raise InstallError("model root catalog identity does not match this image")
+    prepared_by_app = manifest.get("prepared_by_app_release")
+    if not isinstance(prepared_by_app, str) or not re.fullmatch(
+        rf"{re.escape(DORADO_VERSION)}-r[1-9][0-9]*", prepared_by_app
+    ):
+        raise InstallError("model root preparer app identity is invalid")
+    prepared_by_runtime = manifest.get("prepared_by_runtime_version")
+    if not isinstance(prepared_by_runtime, str) or not prepared_by_runtime.startswith(
+        f"{DORADO_VERSION}+"
+    ):
+        raise InstallError("model root preparer runtime identity is invalid")
+    if manifest.get("license_status") != LICENSE_STATUS:
+        raise InstallError("model root resource-license status is inconsistent")
+    if manifest.get("license_boundary") != LICENSE_BOUNDARY:
+        raise InstallError("model root resource-license boundary is inconsistent")
+    if manifest.get("resource_acquisition") != "authorized-local-archive-import":
+        raise InstallError("model root resource-acquisition mode is inconsistent")
+    if manifest.get("resource_authorization_confirmed_by_caller") is not True:
+        raise InstallError("model root resource-authorization receipt is missing")
+    if ready.get("schema") != "taffish.dorado.model-root-ready.v1":
+        raise InstallError("root ready schema is not recognized")
+    if ready.get("catalog_identity_sha256") != catalog["catalog_identity_sha256"]:
+        raise InstallError("root ready catalog identity does not match this image")
+    if ready.get("manifest_sha256") != sha256(manifest_path):
+        raise InstallError("root ready marker does not match the root manifest")
+    if ready.get("inventory_sha256") != sha256(inventory_path):
+        raise InstallError("root ready marker does not match the root inventory")
+    members = manifest.get("members")
+    if not isinstance(members, list) or not members or len(members) != manifest.get("member_count"):
+        raise InstallError("root manifest has no positive, consistent member inventory")
+    if sorted(members) != public_model_dirs(root):
+        raise InstallError("root manifest and installed model directories differ")
+    for model_id in sorted(members):
+        verify_member(root, model_id, catalog, entries, thorough=thorough)
+    expected_lines = ["model_id\tarchive_sha256\tinstalled_files\tinstalled_bytes"]
+    for model_id in sorted(members):
+        member = verify_member(root, model_id, catalog, entries, thorough=False)
+        expected_lines.append(
+            "\t".join(
+                (
+                    model_id,
+                    member["archive_sha256"],
+                    str(member["installed_files"]),
+                    str(member["installed_bytes"]),
+                )
+            )
+        )
+    if inventory_path.read_text() != "\n".join(expected_lines) + "\n":
+        raise InstallError("root inventory TSV does not match member manifests")
+    verify_shared_permissions(root)
+    return manifest
+
+
+def acquire_lock(root: Path) -> BinaryIO:
+    require_control_layout(root, create=True)
+    lock_dir = root / CONTROL_DIR / "locks"
+    lock_path = lock_dir / "install.lock"
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(lock_path, flags, 0o644)
+    except OSError as error:
+        raise InstallError(f"unable to open a safe model install lock: {lock_path}") from error
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISREG(metadata.st_mode):
+        os.close(descriptor)
+        raise InstallError(f"model install lock is not a regular file: {lock_path}")
+    os.fchmod(descriptor, 0o644)
+    handle = os.fdopen(descriptor, "r+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        handle.close()
+        raise InstallError(f"another Dorado model installer holds {lock_path}") from error
+    return handle
+
+
+def restore_file(path: Path, previous: bytes | None) -> None:
+    require_safe_regular_or_absent(path, "metadata rollback target")
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic_write(path, previous)
+
+
+def install_entry(
+    root: Path,
+    entry: CatalogEntry,
+    catalog: dict,
+    entries: dict[str, CatalogEntry],
+    archive_dir: Path | None,
+    force: bool,
+    minimum_free_gb: float,
+) -> str:
+    destination = root / entry.model_id
+    manifest_path, ready_path = control_paths(root, entry.model_id)
+    require_control_layout(root, create=True)
+    require_safe_control_metadata(root, (entry.model_id,))
+    require_clean_transaction_dir(root)
+    destination_exists = require_real_directory(destination, "existing model path")
+    if destination_exists and manifest_path.is_file() and ready_path.is_file() and not force:
+        manifest = verify_member(root, entry.model_id, catalog, entries, thorough=True)
+        if manifest.get("archive_sha256") != entry.archive_sha256:
+            raise InstallError(f"installed model has a different archive identity: {entry.model_id}")
+        print(f"Already installed and verified: {entry.model_id}")
+        return "verified-existing"
+    if destination_exists and not force:
+        raise InstallError(
+            f"existing model path is incomplete or untracked: {destination}; "
+            "verify the source and use --force to replace it"
+        )
+
+    staging_parent = root / CONTROL_DIR / "staging"
+    previous_manifest = manifest_path.read_bytes() if manifest_path.exists() else None
+    previous_ready = ready_path.read_bytes() if ready_path.exists() else None
+    require_free_space(root, minimum_free_gb, "before local archive import")
+
+    staging: Path | None = None
+    backup: Path | None = None
+    staged_model: Path | None = None
+    archive: VerifiedArchive | None = None
+    try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{entry.model_id}.stage-", dir=staging_parent)
+        )
+        archive = archive_for_entry(entry, archive_dir, staging)
+        require_free_space(root, minimum_free_gb, "after verified archive snapshot")
+        staged_model = safe_extract_model(archive, staging, entry.model_id)
+        set_shared_permissions(staged_model)
+        files = file_inventory(staged_model)
+        manifest = build_member_manifest(
+            entry,
+            archive.archive_bytes,
+            archive.archive_sha256,
+            files,
+            catalog,
+        )
+        if destination_exists:
+            backup = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{entry.model_id}.backup-", dir=staging_parent
+                )
+            )
+            backup.rmdir()
+            os.replace(destination, backup)
+        os.replace(staged_model, destination)
+        write_member_metadata(root, entry.model_id, manifest)
+        rebuild_root_metadata(root, catalog, entries, thorough=True)
+    except BaseException as original_error:
+        rollback_errors = []
+        if archive is not None:
+            try:
+                archive.close()
+            except BaseException as error:
+                rollback_errors.append(f"unable to close verified archive snapshot: {error}")
+        promoted = (
+            staged_model is not None
+            and not staged_model.exists()
+            and destination.exists()
+        )
+        if promoted:
+            try:
+                shutil.rmtree(destination)
+            except BaseException as error:
+                rollback_errors.append(f"unable to remove failed replacement: {error}")
+        if backup is not None and backup.exists():
+            try:
+                os.replace(backup, destination)
+            except BaseException as error:
+                rollback_errors.append(
+                    f"unable to restore old model; recovery copy retained at {backup}: "
+                    f"{error}"
+                )
+        try:
+            restore_file(manifest_path, previous_manifest)
+            restore_file(ready_path, previous_ready)
+        except BaseException as error:
+            rollback_errors.append(f"unable to restore member metadata: {error}")
+        if not rollback_errors:
+            try:
+                rebuild_root_metadata(root, catalog, entries, thorough=True)
+            except BaseException as error:
+                (root / ROOT_READY).unlink(missing_ok=True)
+                if destination_exists:
+                    rollback_errors.append(f"unable to verify restored model root: {error}")
+        if staging is not None and staging.exists():
+            try:
+                shutil.rmtree(staging)
+            except BaseException as error:
+                rollback_errors.append(
+                    f"unable to remove failed transaction staging at {staging}: {error}"
+                )
+        if rollback_errors:
+            (root / ROOT_READY).unlink(missing_ok=True)
+            raise InstallError(
+                f"installation failed ({original_error}); rollback incomplete: "
+                + "; ".join(rollback_errors)
+            ) from original_error
+        raise
+    cleanup_errors = []
+    if archive is not None:
+        try:
+            archive.close()
+        except BaseException as error:
+            cleanup_errors.append(f"unable to close verified archive snapshot: {error}")
+    for transaction_path, description in (
+        (staging, "verified snapshot/extraction staging"),
+        (backup, "replaced-model backup"),
+    ):
+        if transaction_path is not None and transaction_path.exists():
+            try:
+                shutil.rmtree(transaction_path)
+            except BaseException as error:
+                cleanup_errors.append(
+                    f"unable to remove {description} at {transaction_path}: {error}"
+                )
+    if cleanup_errors:
+        (root / ROOT_READY).unlink(missing_ok=True)
+        raise InstallError(
+            "model installed but transaction cleanup failed; prepared root was "
+            "invalidated: " + "; ".join(cleanup_errors)
+        )
+    print(f"Installed and verified: {entry.model_id}")
+    return "installed"
+
+
+def print_plan(
+    selected: Iterable[CatalogEntry],
+    root: Path,
+    archive_dir: Path | None,
+    minimum_free_gb: float,
+    catalog: dict,
+) -> None:
+    print(f"Dorado version: {DORADO_VERSION}")
+    print(f"Dorado runtime: {DORADO_RUNTIME_VERSION}")
+    print(f"TAFFISH app release: {APP_RELEASE}")
+    print(f"Catalog identity: {catalog['catalog_identity_sha256']}")
+    print(f"Destination root: {root}")
+    print(f"Minimum free space after each verified archive snapshot: {minimum_free_gb:g} GiB")
+    print(f"Resource license status: {LICENSE_STATUS}")
+    print(f"Resource license boundary: {LICENSE_BOUNDARY}")
+    print("Installation concurrency: 1")
+    for entry in selected:
+        print(f"Model: {entry.model_id}")
+        print(f"  type: {entry.model_type}")
+        print(f"  source: {entry.url}")
+        print(f"  archive_sha256: {entry.archive_sha256}")
+        size = entry.expected_archive_bytes
+        print(f"  expected_archive_bytes: {size if size is not None else 'unknown'}")
+        if size is None:
+            print("  size_reason: Dorado 2.1.2 catalog does not publish archive sizes")
+        if archive_dir is not None:
+            print(f"  local_archive: {archive_dir / (entry.model_id + '.zip')}")
+        else:
+            print(f"  local_archive: required {entry.model_id}.zip via --archive-dir")
+        print(f"  destination: {root / entry.model_id}")
+
+
+def print_inventory(
+    root: Path, catalog: dict, entries: dict[str, CatalogEntry]
+) -> None:
+    manifest = verify_root(root, catalog, entries, thorough=False)
+    print((root / ROOT_INVENTORY).read_text(), end="")
+    print(f"catalog_identity_sha256\t{manifest['catalog_identity_sha256']}")
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Import explicitly selected, independently acquired Dorado 2.1.2 "
+            "model archives with fixed SHA256, lock, staging, atomic promotion, "
+            "manifest inventory, and shared-readable permissions. TAFFISH performs "
+            "no model download, and no selector defaults to all."
+        )
+    )
+    parser.add_argument("--model", action="append", default=[], metavar="EXACT_ID")
+    parser.add_argument("--list-models", action="store_true")
+    parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
+    parser.add_argument("--archive-dir", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--runtime-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--inventory", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB)
+    parser.add_argument("--jobs", type=int, choices=(1,), default=1)
+    parser.add_argument(
+        "--confirm-authorized-local-import",
+        action="store_true",
+        help=(
+            "confirm that the caller independently obtained the supplied archives "
+            "and is authorized to import/use them, including any intended site reuse"
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    catalog, entries = load_catalog()
+    root = args.model_root.expanduser()
+    if not root.is_absolute():
+        raise InstallError("--model-root must be an absolute, non-root path")
+    root = root.resolve(strict=False)
+    if root == Path("/"):
+        raise InstallError("--model-root must be an absolute, non-root path")
+    archive_dir = (
+        args.archive_dir.expanduser().resolve(strict=False)
+        if args.archive_dir is not None
+        else None
+    )
+    require_separate_resource_paths(root, archive_dir)
+    if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
+        raise InstallError("--min-free-gb must be a finite, non-negative number")
+
+    if args.list_models:
+        if (
+            args.model
+            or args.dry_run
+            or args.verify_only
+            or args.runtime_check
+            or args.inventory
+        ):
+            raise InstallError("--list-models cannot be combined with another operation")
+        print("type\tmodel_id\tarchive_sha256\texpected_archive_bytes")
+        for entry in sorted(entries.values(), key=lambda item: (item.model_type, item.model_id)):
+            size = entry.expected_archive_bytes
+            print(
+                f"{entry.model_type}\t{entry.model_id}\t{entry.archive_sha256}\t"
+                f"{size if size is not None else 'unknown'}"
+            )
+        return 0
+
+    if args.inventory:
+        if args.model or args.dry_run or args.verify_only or args.runtime_check:
+            raise InstallError("--inventory cannot be combined with another operation")
+        print_inventory(root, catalog, entries)
+        return 0
+
+    if args.runtime_check:
+        if args.model or args.dry_run or args.verify_only or args.force:
+            raise InstallError("--runtime-check cannot be combined with another operation")
+        verify_root(root, catalog, entries, thorough=False)
+        return 0
+
+    if args.verify_only:
+        if args.dry_run or args.force:
+            raise InstallError("--verify-only cannot be combined with install options")
+        manifest = verify_root(root, catalog, entries, thorough=True)
+        if args.model:
+            selected = resolve_models(args.model, entries)
+            absent = [item.model_id for item in selected if item.model_id not in manifest["members"]]
+            if absent:
+                raise InstallError("requested models are absent: " + ", ".join(absent))
+        print(
+            f"Verified Dorado model root: {root} "
+            f"({manifest['member_count']} members)"
+        )
+        return 0
+
+    selected = resolve_models(args.model, entries)
+    if args.dry_run:
+        print_plan(selected, root, archive_dir, args.min_free_gb, catalog)
+        return 0
+    if not args.confirm_authorized_local_import:
+        raise InstallError(
+            "installation requires --confirm-authorized-local-import; independently "
+            "obtain the exact archives and review the README resource-license boundary"
+        )
+
+    require_install_mount(root)
+    os.umask(0o022)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o755)
+    require_control_layout(root, create=True)
+    require_safe_control_metadata(root, tuple(item.model_id for item in selected))
+    lock = acquire_lock(root)
+    try:
+        for entry in selected:
+            install_entry(
+                root,
+                entry,
+                catalog,
+                entries,
+                archive_dir,
+                args.force,
+                args.min_free_gb,
+            )
+        manifest = verify_root(root, catalog, entries, thorough=True)
+        print(
+            f"Prepared Dorado model root: {root} "
+            f"({manifest['member_count']} members)"
+        )
+    finally:
+        lock.close()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (InstallError, OSError, zipfile.BadZipFile) as error:
+        print(f"dorado-download-models: error: {error}", file=sys.stderr)
+        raise SystemExit(1)
