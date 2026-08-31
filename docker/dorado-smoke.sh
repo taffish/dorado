@@ -660,11 +660,12 @@ PY
 
 run_model_policy_fixture() {
     tmp="/tmp/taf-dorado-model-policy-$$"
-    rm -rf "$tmp" /models
-    mkdir -p "$tmp" /models/dorado
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
     python3 - "$tmp" <<'PY'
 import importlib.machinery
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -676,7 +677,8 @@ module = importlib.machinery.SourceFileLoader(
 ).load_module()
 catalog, entries = module.load_catalog()
 entry = entries["rna004_fast@v6.0.0"]
-root = Path("/models/dorado")
+root = work / "models" / "dorado"
+root.mkdir(parents=True)
 model_root = root / entry.model_id
 model_root.mkdir(parents=True)
 (model_root / "config.toml").write_text("[synthetic-policy-fixture]\n")
@@ -694,8 +696,11 @@ module.write_member_metadata(root, entry.model_id, manifest)
 module.rebuild_root_metadata(root, catalog, entries, thorough=True)
 
 def run_wrapper():
+    environment = os.environ.copy()
+    environment["TAFFISH_DORADO_SMOKE_MODEL_ROOT"] = str(root)
     return subprocess.run(
         ["/usr/local/bin/dorado", "--version"],
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -751,7 +756,7 @@ module.set_shared_permissions(model_root)
 module.verify_root(root, catalog, entries, thorough=True)
 shutil.rmtree(root)
 PY
-    rm -rf "$tmp" /models
+    rm -rf "$tmp"
 }
 
 case "$mode" in

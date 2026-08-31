@@ -7,11 +7,11 @@ Package identity:
 - name: `dorado`
 - command: `taf-dorado`
 - kind: `tool`
-- TAFFISH version: `2.1.2-r1`
+- TAFFISH version: `2.1.2-r2`
 - TAFFISH app license: Apache-2.0
 - upstream release: `nanoporetech/dorado` `v2.1.2`
 - runtime version: `2.1.2+8b8fc5d`
-- container image: `ghcr.io/taffish/dorado:2.1.2-r1`
+- container image: `ghcr.io/taffish/dorado:2.1.2-r2`
 - native platform: `linux/amd64`
 - default upstream command: `dorado`
 
@@ -33,6 +33,11 @@ Upstream 2.1.2 is a bug-fix release after 2.1.1. It fixes the `summary`
 `barcode_arrangement` column being reported as `unclassified`, and fixes
 non-determinism with the v6.0.0 HAC model. It does not add or remove public
 commands or change the upstream platform distributions.
+
+TAFFISH release r2 is a same-upstream backend repair. It moves the synthetic
+`model-policy` direct-smoke root from the production mount target `/models` to
+the command's unique `/tmp` tree, so the exact policy launcher can be tested on
+a read-only SIF without weakening the production `/models/dorado` contract.
 
 The TAFFISH wrapper keeps command dispatch thin while adding only the model
 resource policy required for reproducible runs:
@@ -109,8 +114,9 @@ for Docker, Podman and Apptainer. Choose a backend with
 `TAFFISH_CONTAINER_BACKEND=docker`, `podman`, or `apptainer`; the archive placed
 under the host install parent's `imports/` directory appears at the stable
 container path `/model-install/imports`, so no additional archive mount is
-needed. Docker and Podman setup/mount behavior is runtime-tested; Apptainer is
-contract-only on this host because the backend is unavailable.
+needed. Docker, Podman and Apptainer setup/read-only mount behavior is
+runtime-tested; the Apptainer evidence used the actual candidate SIF under an
+ordinary UID/GID 1000 payload in an isolated Linux VM.
 
 If an incomplete or damaged higher-priority root already exists, normal
 auto-discovery intentionally fails before the resource import command starts.
@@ -186,7 +192,7 @@ does not publish expected archive sizes in that catalog, so `--dry-run` reports
 `823110c79555352cd3dbebcae2cc4ff0c3b82c44442f4d861493266a6e00e796`, and
 the sorted model-name-set identity is
 `25033e36fbfdeba21d138ff19e60baf36edfb0d9647cb54450753824af368971`.
-These resource identities are distinct from app release `2.1.2-r1` and from
+These resource identities are distinct from app release `2.1.2-r2` and from
 each member archive SHA256. The default `--min-free-gb 5` is a remaining-space
 floor on the persistent install filesystem before import and after the private
 verified archive snapshot; it is not a model-size estimate or a guarantee that
@@ -293,10 +299,10 @@ that app-intrinsic argument in `TAFFISH_*_RUN_ARGS`.
 
 | Capability | Docker | Podman | Apptainer | Validation and boundary |
 | --- | --- | --- | --- | --- |
-| CPU and backend-neutral CLI | Available; wrapper selects `linux/amd64` | Available; wrapper selects `linux/amd64` | Not runtime-validated because no Apptainer installation was available | Docker/Podman wrapper, help, trim, and aligner paths were validated; model-dependent CPU basecalling was not validated |
+| CPU and backend-neutral CLI | Available; wrapper selects `linux/amd64` | Available; wrapper selects `linux/amd64` | Available from the actual read-only amd64 SIF on a compatible amd64 runtime | Docker/Podman wrappers and the Apptainer 1.5.3 SIF passed exact help, trim, aligner and policy smoke; model-dependent CPU basecalling was not validated |
 | NVIDIA GPU | Optional `--gpus all`; command below | Optional CDI device; command below | Optional `--nv`; command below | Syntax is documented, but no GPU path was runtime-validated because no NVIDIA host was available |
-| Prepared read-only model root | Automatic `--volume` from a standard/override root | Automatic `--volume` from the same contract | Automatic `--bind` from the same contract | Docker and Podman read-only mount/disable paths were runtime-validated; Apptainer remains unavailable locally; model-dependent basecalling is separate |
-| arm64 host | amd64 emulation | amd64 emulation | No supported or validated path in this release | Upstream Jetson-specific archives are not generic arm64 substitutes |
+| Prepared read-only model root | Automatic `--volume` from a standard/override root | Automatic `--volume` from the same contract | Automatic `--bind` from the same contract | All three canonical wrapper contracts passed explicit root, automatic discovery, disable, fail-closed and writable install-bind checks; the fixture is synthetic, not a production model |
+| arm64 host | amd64 emulation | amd64 emulation | No native arm64 payload; controlled amd64 emulation was used only for packaging QA | A production Apptainer site should use native linux/amd64 unless its administrator has configured cross-architecture emulation; Jetson archives are not generic arm64 substitutes |
 
 Dorado is optimized for NVIDIA GPUs, but CPU mode and non-basecalling commands
 do not require a device mount. GPU access is optional machine/site policy, so it
@@ -323,8 +329,8 @@ taf-dorado dorado basecaller \
   pod5s/ --device cuda:all > calls.bam
 ```
 
-Apptainer on a native `linux/amd64` NVIDIA host (documented syntax only; the
-backend and GPU path were not runtime-validated):
+Apptainer on a native `linux/amd64` NVIDIA host (the backend and model binds
+were runtime-validated; the GPU path was not):
 
 ```sh
 TAFFISH_APPTAINER_RUN_ARGS="--nv" \
@@ -355,7 +361,8 @@ taf-dorado dorado basecaller \
   /models/dorado/MODEL pod5s/ --device cpu > calls.bam
 ```
 
-The Apptainer bind contract remains runtime-unvalidated for this release. A
+The canonical Apptainer bind contract passed on the actual candidate SIF. If
+automatic discovery must be bypassed while diagnosing a host path, the
 copyable manual fallback is:
 
 ```sh
@@ -440,6 +447,15 @@ The smoke checks cover:
 - a tiny offline `dorado trim --sequencing-kit ... --emit-fastq` path on a synthetic FASTQ file.
 - a tiny offline `dorado aligner` FASTA/FASTQ path.
 - dynamic-library resolution for the main Dorado executable during image build.
+
+The final manifest contains 11 executable-existence assertions and ten test
+commands. All 21 exact commands passed in fresh, network-disabled Docker and
+Podman containers, in non-root read-only-root proxies with only `/tmp` writable,
+and through the actual read-only Apptainer 1.5.3 amd64 SIF as UID/GID 1000. The
+canonical TAFFISH wrapper then passed real writable `/model-install` and
+read-only `/models/dorado` binds for all three backends. These resource checks
+used a catalog-consistent synthetic fixture and do not claim a real ONT model or
+scientific basecalling result.
 
 Metadata smoke deliberately does not import production models, run GPU basecalling, run
 large POD5 datasets, call variants, polish assemblies, or validate scientific

@@ -2,11 +2,19 @@
 set -eu
 
 if [ "${1:-}" != "download" ]; then
-    if [ -e /models/dorado ]; then
+    dorado_model_root="${TAFFISH_DORADO_SMOKE_MODEL_ROOT:-/models/dorado}"
+    case "$dorado_model_root" in
+        /models/dorado|/tmp/taf-dorado-model-policy-*/models/dorado) ;;
+        *)
+            echo "dorado: refusing an invalid internal model-policy root: $dorado_model_root" >&2
+            exit 64
+            ;;
+    esac
+    if [ -e "$dorado_model_root" ]; then
         if ! dorado-download-models \
             --runtime-check \
-            --model-root /models/dorado; then
-            echo "dorado: refusing an invalid prepared model root at /models/dorado" >&2
+            --model-root "$dorado_model_root"; then
+            echo "dorado: refusing an invalid prepared model root at $dorado_model_root" >&2
             exit 64
         fi
     fi

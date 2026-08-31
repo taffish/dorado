@@ -1,4 +1,4 @@
-dorado 2.1.2-r1
+dorado 2.1.2-r2
 
 Purpose:
   Run Oxford Nanopore Dorado basecalling and read-processing commands.
@@ -54,7 +54,7 @@ Backend examples for an explicit prepared root:
     TAFFISH_CONTAINER_BACKEND=podman taf-dorado dorado --version
   TAFFISH_DORADO_MODEL_PATH=/abs/models/2.1.2 \
     TAFFISH_CONTAINER_BACKEND=apptainer taf-dorado dorado --version
-  Docker/Podman use tested amd64 emulation on arm64; Apptainer has no arm64 path and was unavailable.
+  Docker/Podman amd64 emulation and the actual Apptainer amd64 SIF were tested; Apptainer has no native arm64 payload.
   Fallback: TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 \
     TAFFISH_APPTAINER_RUN_ARGS="--bind /abs/models/2.1.2:/models/dorado:ro" \
     TAFFISH_CONTAINER_BACKEND=apptainer taf-dorado dorado --version

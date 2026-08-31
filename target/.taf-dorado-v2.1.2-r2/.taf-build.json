@@ -1,0 +1,6 @@
+{
+  "artifact": "taf-dorado-v2.1.2-r2",
+  "schema": "taffish.build/v1",
+  "source_sha256": "2ff6519cdd3708d192998bacf6fd34621c5316c2dc8fc7e3639ce5158b405225",
+  "wrapper_sha256": "59eb25797bf6847f07eb7dec1d2ec9c13c51957e544815c72cd11f58f68e959c"
+}
