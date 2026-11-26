@@ -1,90 +1,83 @@
-dorado 2.1.2-r2
+dorado 2.2.0-r1
 
 Purpose:
-  Run Oxford Nanopore Dorado basecalling and read-processing commands.
+  Run Oxford Nanopore Dorado analysis and read-processing commands.
+  Upstream license v2.0 limits use to Research Purposes and Nanopore Data.
 
 Usage:
   taf-dorado -- --help
   taf-dorado dorado COMMAND [OPTIONS]
   taf-dorado dorado-download-models --help
+  Set TAFFISH_CONTAINER_BACKEND=docker, podman, or apptainer as needed.
 
-Import one exact model for one user (replace MODEL):
-  MODEL=dna_r10.4.1_e8.2_400bps_hac@v6.0.0
+Import an authorized model for one user:
+  MODEL=dna_r10.4.1_e8.2_400bps_hac@v6.1.0
   ROOT="$HOME/.local/share/taffish/models/dorado"
   mkdir -p "$ROOT/imports"
-  Independently obtain the authorized exact MODEL.zip and put it in ROOT/imports.
+  Independently obtain the authorized ZIP at "$ROOT/imports/$MODEL.zip".
   TAFFISH_DORADO_MODEL_INSTALL_ROOT="$ROOT" \
     taf-dorado dorado-download-models --dry-run --model "$MODEL"
   TAFFISH_DORADO_MODEL_INSTALL_ROOT="$ROOT" \
     taf-dorado dorado-download-models --archive-dir /model-install/imports \
     --model "$MODEL" --confirm-authorized-local-import
-  Set TAFFISH_CONTAINER_BACKEND=docker, podman, or apptainer as needed.
+
 Import once for authorized site reuse:
-  Only do this if your organization's ONT terms authorize internal site sharing.
-  Have an administrator create ROOT=/usr/local/share/taffish/models/dorado,
-  place the independently obtained ZIP in ROOT/imports, and run the same import
-  command with TAFFISH_DORADO_MODEL_INSTALL_ROOT="$ROOT". Then remove ordinary-user
-  write access. Users need no sudo, network, or write permission at run time.
+  First confirm that your ONT terms authorize internal sharing.
+  ROOT=/usr/local/share/taffish/models/dorado
+  sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$ROOT" "$ROOT/imports"
+  Place the authorized ZIP in "$ROOT/imports", then run the import above.
+  Only the administrator owns writable files; ordinary users need no sudo.
 
-Repair an incomplete root:
-  TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 \
-  TAFFISH_DORADO_MODEL_INSTALL_ROOT="$ROOT" \
-    taf-dorado dorado-download-models --archive-dir /model-install/imports \
-    --model "$MODEL" --force --confirm-authorized-local-import
-
-Use a prepared model:
-  taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ \
+Use prepared resources:
+  taf-dorado dorado basecaller \
+    /models/dorado/dna_r10.4.1_e8.2_400bps_hac@v6.1.0 pod5s/ \
     --device cpu > calls.bam
   taf-dorado dorado aligner ref.fa calls.bam > aligned.bam
   taf-dorado dorado summary calls.bam > summary.tsv
+  taf-dorado dorado trim reads.fq --sequencing-kit SQK-LSK114 \
+    --emit-fastq > trimmed.fq
 
-Model root behavior:
-  Models are not in the image, and the TAFFISH helper performs no model download.
-  It imports only exact repeatable --model IDs from caller-supplied fixed ZIPs.
-  Discovery order is TAFFISH_DORADO_MODEL_PATH, personal, /usr/local, then /opt.
-  Host paths may not contain whitespace, comma, colon, or glob characters.
-  TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 disables automatic mounting.
-  Auto-mount exposes /models/dorado but never chooses a model for you.
-  Deep-validate: taf-dorado dorado-download-models --verify-only --model-root /models/dorado.
+Model discovery and checks:
+  Models are not bundled. The helper performs no network download.
+  Repeat --model with exact IDs from: taf-dorado dorado-download-models --list-models
+  The version root is 2.2.0; never reuse an older version root as if it were new.
+  Discovery: TAFFISH_DORADO_MODEL_PATH, personal, /usr/local, then /opt.
+  Prepared roots are mounted read-only at /models/dorado and fully validated.
+  Valid symlinks are resolved; missing, broken or corrupt roots fail explicitly.
+  Resource mount paths cannot contain whitespace, comma, colon or glob characters.
+  Pass spaced paths as "'reads with spaces.fq'"; host redirects use normal quotes.
+  TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 disables automatic model mounting.
+  Auto-mount never selects a model; pass an exact /models/dorado/MODEL path.
+  taf-dorado dorado-download-models --verify-only --model-root /models/dorado
 
-Backend examples for an explicit prepared root:
-  TAFFISH_DORADO_MODEL_PATH=/abs/models/2.1.2 \
-    TAFFISH_CONTAINER_BACKEND=docker taf-dorado dorado --version
-  TAFFISH_DORADO_MODEL_PATH=/abs/models/2.1.2 \
-    TAFFISH_CONTAINER_BACKEND=podman taf-dorado dorado --version
-  TAFFISH_DORADO_MODEL_PATH=/abs/models/2.1.2 \
+Repair a selected payload with intact metadata:
+  TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 TAFFISH_DORADO_MODEL_INSTALL_ROOT="$ROOT" \
+    taf-dorado dorado-download-models --archive-dir /model-install/imports \
+    --model "$MODEL" --force --confirm-authorized-local-import
+  Force does not bypass other members' validation or remove old recovery data.
+  For damaged root metadata or retained staging, preserve the old root and
+  import into a new empty root; inspect recovery paths before removal.
+
+Explicit root and backend:
+  TAFFISH_DORADO_MODEL_PATH=/abs/models/2.2.0 \
     TAFFISH_CONTAINER_BACKEND=apptainer taf-dorado dorado --version
-  Docker/Podman amd64 emulation and the actual Apptainer amd64 SIF were tested; Apptainer has no native arm64 payload.
-  Fallback: TAFFISH_DORADO_MODEL_AUTO_MOUNT=0 \
-    TAFFISH_APPTAINER_RUN_ARGS="--bind /abs/models/2.1.2:/models/dorado:ro" \
-    TAFFISH_CONTAINER_BACKEND=apptainer taf-dorado dorado --version
+  The same override works with docker and podman. This image is linux/amd64.
 
-NVIDIA GPU syntax (not runtime-validated here):
+Optional NVIDIA GPU (requires host runtime configuration):
   TAFFISH_DOCKER_RUN_ARGS="--gpus all" TAFFISH_CONTAINER_BACKEND=docker \
-    taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ \
-    --device cuda:all > calls.bam
-  TAFFISH_PODMAN_RUN_ARGS="--device nvidia.com/gpu=all" \
-    TAFFISH_CONTAINER_BACKEND=podman taf-dorado dorado basecaller \
-    /models/dorado/MODEL pod5s/ --device cuda:all > calls.bam
+    taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ --device cuda:all > calls.bam
+  TAFFISH_PODMAN_RUN_ARGS="--device nvidia.com/gpu=all" TAFFISH_CONTAINER_BACKEND=podman \
+    taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ --device cuda:all > calls.bam
   TAFFISH_APPTAINER_RUN_ARGS="--nv" TAFFISH_CONTAINER_BACKEND=apptainer \
-    taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ \
-    --device cuda:all > calls.bam
-  No NVIDIA host was available. CPU is the non-GPU fallback, but model-dependent
-  CPU basecalling was not validated for this release.
+    taf-dorado dorado basecaller /models/dorado/MODEL pod5s/ --device cuda:all > calls.bam
+  CPU --device cpu needs no GPU mapping; command/model compatibility still applies.
 
-Network and license boundary:
-  Normal analysis validates prepared roots and blocks implicit model downloads.
-  The normal launcher has no opt-out, but it is not a container security boundary;
-  direct /opt/dorado/bin/dorado use bypasses validation and produces no receipt.
-  No authoritative separate model-resource terms were found. The helper neither
-  downloads nor redistributes models; import/reuse requires separate authorization.
-
-Inputs and outputs:
-  basecaller takes an exact model path and POD5 input. Commands document their
-  inputs in COMMAND --help. Most output streams to stdout; demux and smallvar can
-  write output directories.
+Network and output behavior:
+  Normal analysis blocks implicit model downloads; supply compatible local models.
+  Explicit upstream download is manual setup and does not create TAFFISH metadata.
+  Most output streams to stdout; demux/smallvar also support output directories.
+  Check COMMAND --help for required inputs and options. No GUI service is started.
 
 More help:
-  taf-dorado dorado basecaller --help
   https://github.com/taffish/dorado#readme
   https://software-docs.nanoporetech.com/dorado/latest/

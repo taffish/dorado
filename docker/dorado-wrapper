@@ -10,7 +10,7 @@ if [ "${1:-}" != "download" ]; then
             exit 64
             ;;
     esac
-    if [ -e "$dorado_model_root" ]; then
+    if [ -e "$dorado_model_root" ] || [ -L "$dorado_model_root" ]; then
         if ! dorado-download-models \
             --runtime-check \
             --model-root "$dorado_model_root"; then

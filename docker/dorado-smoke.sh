@@ -2,6 +2,22 @@
 set -eu
 
 mode="${1:-all}"
+tmp=""
+finish() {
+    result=$?
+    trap - EXIT
+    if [ "$result" -ne 0 ]; then
+        printf >&2 'DORADO_SMOKE_FAIL mode=%s exit=%s\n' "$mode" "$result"
+        if [ -n "$tmp" ] && [ -d "$tmp" ]; then
+            find "$tmp" -maxdepth 1 -type f -name '*.log' -exec tail -c 12000 '{}' \; >&2
+        fi
+    fi
+    case "$tmp" in
+        /tmp/taf-dorado-*) if [ -d "$tmp" ] && [ ! -L "$tmp" ]; then cd /tmp; rm -rf -- "$tmp"; fi ;;
+    esac
+    exit "$result"
+}
+trap finish EXIT
 
 run_help() {
     dorado trim --help 2>&1 | grep -F -- "--sequencing-kit" >/dev/null
@@ -12,30 +28,28 @@ run_help() {
 }
 
 run_licences() {
-    tmp="/tmp/taf-dorado-licences-$$"
-    dorado --licences > "$tmp"
-    grep -F "Third party licences:" "$tmp" >/dev/null
-    grep -F "minimap2" "$tmp" >/dev/null
-    grep -F "htslib" "$tmp" >/dev/null
-    rm -f "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-licences-XXXXXXXX)"
+    dorado --licences > "$tmp/licences.log"
+    grep -F "Third party licences:" "$tmp/licences.log" >/dev/null
+    grep -F "minimap2" "$tmp/licences.log" >/dev/null
+    grep -F "htslib" "$tmp/licences.log" >/dev/null
+    rm -rf -- "$tmp"
 }
 
 run_trim() {
-    tmp="/tmp/taf-dorado-trim-$$"
-    rm -rf "$tmp"
-    mkdir -p "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-trim-XXXXXXXX)"
     cd "$tmp"
     printf '%s\n' "@read1" "ACGTACGTACGTACGTACGT" "+" "####################" > reads.fq
     dorado trim reads.fq --sequencing-kit SQK-LSK114 --emit-fastq > trimmed.fq 2>trim.log
     test -s trimmed.fq
     grep -F "@read1" trimmed.fq >/dev/null
+    test "$(sed -n '2p' trimmed.fq)" = "ACGTACGTACGTACGTACGT"
+    test "$(sed -n '4p' trimmed.fq)" = "####################"
     rm -rf "$tmp"
 }
 
 run_aligner() {
-    tmp="/tmp/taf-dorado-aligner-$$"
-    rm -rf "$tmp"
-    mkdir -p "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-aligner-XXXXXXXX)"
     cd "$tmp"
     printf '%s\n' ">chr1" "ACGTACGTACGTACGTACGTACGTACGTACGT" > ref.fa
     printf '%s\n' "@read1" "ACGTACGTACGTACGT" "+" "################" > reads.fq
@@ -45,16 +59,15 @@ run_aligner() {
 }
 
 run_model_contract() {
-    tmp="/tmp/taf-dorado-model-contract-$$"
-    rm -rf "$tmp"
-    mkdir -p "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-model-contract-XXXXXXXX)"
     dorado-download-models --help > "$tmp/help.txt"
     grep -F -- "--confirm-authorized-local-import" "$tmp/help.txt" >/dev/null
     grep -F "TAFFISH performs no model download" "$tmp/help.txt" >/dev/null
     grep -F "selector defaults to all." "$tmp/help.txt" >/dev/null
     dorado-download-models --list-models > "$tmp/catalog.tsv"
-    test "$(wc -l < "$tmp/catalog.tsv")" -eq 154
+    test "$(wc -l < "$tmp/catalog.tsv")" -eq 167
     grep -F "$(printf 'simplex\tdna_r10.4.1_e8.2_400bps_hac@v6.0.0\t5812471f26a59a717f8d56c2dffe5db603426cbf7701f9361ad3ad1f84ee51f6\tunknown')" "$tmp/catalog.tsv" >/dev/null
+    grep -F "$(printf 'simplex\tdna_r10.4.1_e8.2_400bps_hac@v6.1.0\t2a4baa4b6f9e38583c12a040b44e2395f3517ce3fb36a76e1e16e2173fa1f951\tunknown')" "$tmp/catalog.tsv" >/dev/null
     grep -F "$(printf 'simplex\trna004_fast@v6.0.0\t1efd56cebc1814a84148b6abc4b7e8ba8f690c7285fc6f972fce40546dd569cc\tunknown')" "$tmp/catalog.tsv" >/dev/null
     dorado-download-models \
       --dry-run \
@@ -121,7 +134,7 @@ PY
       fi
     done
     if dorado-download-models \
-      --model-root /model-install/2.1.2 \
+      --model-root /model-install/2.2.0 \
       --archive-dir "$tmp/missing-archives" \
       --min-free-gb 0 \
       --model rna004_fast@v6.0.0 \
@@ -134,15 +147,15 @@ PY
 }
 
 run_model_fixture() {
-    tmp="/tmp/taf-dorado-model-fixture-$$"
-    rm -rf "$tmp"
-    mkdir -p "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-model-fixture-XXXXXXXX)"
     python3 - "$tmp" <<'PY'
 from hashlib import sha256
 import importlib.machinery
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import stat
 import sys
 import zipfile
@@ -188,6 +201,7 @@ root = work / "root"
 root.mkdir()
 model_a = "fixture-model-a@v1"
 archive_a = make_archive(model_a, {"config.toml": "[model]\n", "weights.tensor": b"abc"})
+original_archive_a = archive_a.read_bytes()
 entry_a = entry_for(model_a, archive_a)
 fixture_entries[model_a] = entry_a
 lock = module.acquire_lock(root)
@@ -361,15 +375,15 @@ module.verify_root(root, catalog, fixture_entries, thorough=True)
 
 # Package release/build provenance is recorded but is not the external model identity.
 member = json.loads(saved_member_manifest)
-member["prepared_by_app_release"] = "2.1.2-r99"
-member["prepared_by_runtime_version"] = "2.1.2+future-packaging-build"
+member["prepared_by_app_release"] = "2.2.0-r99"
+member["prepared_by_runtime_version"] = "2.2.0+future-packaging-build"
 module.atomic_write(member_manifest, module.json_bytes(member))
 ready = json.loads(saved_member_ready)
 ready["manifest_sha256"] = module.sha256(member_manifest)
 module.atomic_write(member_ready, module.json_bytes(ready))
 root_value = json.loads(saved_root_manifest)
-root_value["prepared_by_app_release"] = "2.1.2-r99"
-root_value["prepared_by_runtime_version"] = "2.1.2+future-packaging-build"
+root_value["prepared_by_app_release"] = "2.2.0-r99"
+root_value["prepared_by_runtime_version"] = "2.2.0+future-packaging-build"
 module.atomic_write(root_manifest, module.json_bytes(root_value))
 ready = json.loads(saved_root_ready)
 ready["manifest_sha256"] = module.sha256(root_manifest)
@@ -476,13 +490,13 @@ module.verify_root(root, catalog, fixture_entries, thorough=True)
 # filesystem backup receipt, without relying on a later Python stage flag.
 ready_before_backup_interrupt = root_ready.read_bytes()
 model_before_backup_interrupt = (root / model_a / "weights.tensor").read_bytes()
-original_replace = module.os.replace
+original_replace = module.move_directory
 def interrupt_after_backup_rename(source, destination):
     result = original_replace(source, destination)
     if Path(source) == root / model_a and ".backup-" in Path(destination).name:
         raise KeyboardInterrupt("injected post-backup-rename interrupt")
     return result
-module.os.replace = interrupt_after_backup_rename
+module.move_directory = interrupt_after_backup_rename
 try:
     try:
         module.install_entry(root, entry_a, catalog, fixture_entries, archives, True, 0)
@@ -491,7 +505,7 @@ try:
     else:
         raise AssertionError("post-backup-rename interrupt was ignored")
 finally:
-    module.os.replace = original_replace
+    module.move_directory = original_replace
 assert root_ready.read_bytes() == ready_before_backup_interrupt
 assert (root / model_a / "weights.tensor").read_bytes() == model_before_backup_interrupt
 assert not any(staging_parent.iterdir())
@@ -584,8 +598,8 @@ assert sorted(path.name for path in staging_parent.iterdir()) == staging_before_
 module.verify_root(root, catalog, fixture_entries, thorough=True)
 
 # A failure after promotion rolls a forced replacement back to the old tree.
-archive_a = make_archive(model_a, {"config.toml": "[new]\n", "weights.tensor": b"new"})
-replacement = entry_for(model_a, archive_a)
+archive_a.write_bytes(original_archive_a)
+replacement = entry_a
 old_bytes = (root / model_a / "weights.tensor").read_bytes()
 staging_before_rollback = sorted(path.name for path in staging_parent.iterdir())
 original_writer = module.write_member_metadata
@@ -595,8 +609,8 @@ module.write_member_metadata = fail_writer
 try:
     try:
         module.install_entry(root, replacement, catalog, fixture_entries, archives, True, 0)
-    except module.InstallError:
-        pass
+    except module.InstallError as error:
+        assert "injected metadata failure" in str(error), str(error)
     else:
         raise AssertionError("injected post-promotion failure was ignored")
 finally:
@@ -604,6 +618,161 @@ finally:
 assert (root / model_a / "weights.tensor").read_bytes() == old_bytes
 assert sorted(path.name for path in staging_parent.iterdir()) == staging_before_rollback
 module.verify_root(root, catalog, fixture_entries, thorough=True)
+
+# New-member preflight and runtime discovery enforce the same whole-library gate.
+def fingerprint(path):
+    return {str(p.relative_to(path)): (stat.S_IMODE(p.lstat().st_mode), module.sha256(p))
+            for p in path.rglob("*") if p.is_file() and not p.is_symlink()}
+
+for corruption in ("catalog", "orphan", "old-staging", "same-size", "metadata-mode"):
+    saved_manifest = root_manifest.read_bytes()
+    saved_tensor = target.read_bytes()
+    if corruption == "catalog":
+        changed = json.loads(saved_manifest)
+        changed["catalog_identity_sha256"] = "wrong"
+        root_manifest.write_bytes(module.json_bytes(changed))
+    elif corruption == "orphan":
+        orphan = root / module.CONTROL_DIR / "models" / "orphan.ready"
+        orphan.write_text("{}\n")
+    elif corruption == "old-staging":
+        orphan = staging_parent / "older-recovery"
+        orphan.mkdir()
+        (orphan / "preserve").write_text("previous transaction")
+    elif corruption == "metadata-mode":
+        root_manifest.chmod(0o666)
+    else:
+        target.write_bytes(b"!" * len(saved_tensor))
+    before = fingerprint(root)
+    original_load_catalog = module.load_catalog
+    module.load_catalog = lambda: (catalog, fixture_entries)
+    try:
+        for operation in (
+            lambda: module.main(["--runtime-check", "--model-root", str(root)]),
+            lambda: module.install_entry(root, entry_b, catalog, fixture_entries, archives, True, 0),
+        ):
+            try:
+                operation()
+            except module.InstallError:
+                pass
+            else:
+                raise AssertionError(f"whole-library gate accepted {corruption}")
+            assert fingerprint(root) == before, corruption
+    finally:
+        module.load_catalog = original_load_catalog
+        root_manifest.write_bytes(saved_manifest)
+        root_manifest.chmod(0o644)
+        target.write_bytes(saved_tensor)
+        if corruption == "orphan":
+            orphan.unlink()
+        elif corruption == "old-staging":
+            (orphan / "preserve").unlink()
+            orphan.rmdir()
+    module.verify_root(root, catalog, fixture_entries)
+
+# Real OS signals at transaction boundaries preserve the old root byte-for-byte.
+# The test injects timing only; it uses the installed helper's actual handler.
+for signum in (signal.SIGINT, signal.SIGTERM):
+    for point in ("stage-created", "old-renamed", "promoted", "member-written", "root-written"):
+        before = fingerprint(root)
+        child = os.fork()
+        if child == 0:
+            signal.signal(signal.SIGINT, module.on_signal)
+            signal.signal(signal.SIGTERM, module.on_signal)
+            signal.signal(signal.SIGALRM, lambda *_: os._exit(99))
+            signal.alarm(10)
+            def interrupt():
+                os.kill(os.getpid(), signum)
+            original_mkdtemp = module.tempfile.mkdtemp
+            original_move = module.move_directory
+            original_writer = module.write_member_metadata
+            original_rebuild = module.rebuild_root_metadata
+            def create_stage(*args, **kwargs):
+                value = original_mkdtemp(*args, **kwargs)
+                if point == "stage-created":
+                    interrupt()
+                return value
+            def move(source, destination):
+                original_move(source, destination)
+                if point == "old-renamed" and ".backup-" in destination.name:
+                    interrupt()
+                if point == "promoted" and source.parent.name.startswith("." + model_a + ".stage-"):
+                    interrupt()
+            def write(*args, **kwargs):
+                original_writer(*args, **kwargs)
+                if point == "member-written":
+                    interrupt()
+            def rebuild(*args, **kwargs):
+                result = original_rebuild(*args, **kwargs)
+                if point == "root-written":
+                    interrupt()
+                return result
+            module.tempfile.mkdtemp = create_stage
+            module.move_directory = move
+            module.write_member_metadata = write
+            module.rebuild_root_metadata = rebuild
+            try:
+                module.install_entry(root, entry_a, catalog, fixture_entries, archives, True, 0)
+            except module.InstallInterrupted as error:
+                os._exit(128 + error.signum)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                os._exit(98)
+            os._exit(97)
+        _, child_status = os.waitpid(child, 0)
+        assert os.WIFEXITED(child_status) and os.WEXITSTATUS(child_status) == 128 + signum, (point, child_status)
+        assert fingerprint(root) == before, point
+        assert not any(staging_parent.iterdir()), point
+        module.verify_root(root, catalog, fixture_entries)
+        assert module.install_entry(root, entry_a, catalog, fixture_entries, archives, False, 0) == "verified-existing"
+
+# A cleanup-time parent swap must neither traverse nor delete the outside tree.
+race_root = work / "cleanup-race-root"
+shutil.copytree(root, race_root)
+race_staging = race_root / module.CONTROL_DIR / "staging"
+held_staging = work / "held-staging"
+outside = work / "cleanup-outside"
+outside.mkdir()
+(outside / "sentinel").write_text("outside must survive")
+original_remove = module.remove_owned_tree
+swapped = []
+def replace_parent_before_cleanup(path, expected, parent):
+    if not swapped:
+        race_staging.rename(held_staging)
+        race_staging.symlink_to(outside, target_is_directory=True)
+        decoy = outside / path.name
+        decoy.mkdir()
+        (decoy / "sentinel").write_text("do not delete this decoy")
+        swapped.append(fingerprint(outside))
+    return original_remove(path, expected, parent)
+module.remove_owned_tree = replace_parent_before_cleanup
+try:
+    try:
+        module.install_entry(race_root, entry_a, catalog, fixture_entries, archives, True, 0)
+    except module.InstallError as error:
+        assert "transaction cleanup failed" in str(error), str(error)
+    else:
+        raise AssertionError("cleanup parent symlink was accepted")
+finally:
+    module.remove_owned_tree = original_remove
+assert swapped and fingerprint(outside) == swapped[0]
+assert not (race_root / module.ROOT_READY).exists()
+assert any(held_staging.iterdir()), "recovery data was lost"
+race_staging.unlink()
+held_staging.rename(race_staging)
+retained = fingerprint(race_root)
+try:
+    module.install_entry(race_root, entry_a, catalog, fixture_entries, archives, True, 0)
+except module.InstallError as error:
+    assert "administrator review" in str(error)
+else:
+    raise AssertionError("retry removed old recovery data")
+assert fingerprint(race_root) == retained
+recovered = work / "recovered-new-root"
+recovered.mkdir()
+assert module.install_entry(recovered, entry_a, catalog, fixture_entries, archives, False, 0) == "installed"
+assert module.install_entry(recovered, entry_a, catalog, fixture_entries, archives, False, 0) == "verified-existing"
+module.verify_root(recovered, catalog, fixture_entries)
 
 # The global non-blocking lock rejects a concurrent installer.
 lock = module.acquire_lock(root)
@@ -621,6 +790,10 @@ assert os.WIFEXITED(status_code) and os.WEXITSTATUS(status_code) == 0
 
 # Ctrl-C during cleanup invalidates readiness, retains the recovery backup and
 # blocks every retry until an administrator inspects/removes the orphan.
+# Reinstall the identical pinned archive; a different checksum for the same
+# catalog member is intentionally no longer accepted by install preflight.
+archive_a.write_bytes(original_archive_a)
+replacement = entry_a
 fixture_entries[model_a] = replacement
 original_rmtree = module.shutil.rmtree
 def interrupt_backup_cleanup(path, *args, **kwargs):
@@ -659,9 +832,7 @@ PY
 }
 
 run_model_policy_fixture() {
-    tmp="/tmp/taf-dorado-model-policy-$$"
-    rm -rf "$tmp"
-    mkdir -p "$tmp"
+    tmp="$(mktemp -d /tmp/taf-dorado-model-policy-XXXXXXXX)"
     python3 - "$tmp" <<'PY'
 import importlib.machinery
 import json
@@ -714,7 +885,7 @@ def expect_rejected(label):
         raise AssertionError(f"policy launcher did not identify invalid root: {label}")
 
 result = run_wrapper()
-assert result.returncode == 0 and "2.1.2+8b8fc5d" in result.stdout
+assert result.returncode == 0 and "2.2.0+645d4e4" in result.stdout
 
 root_ready = root / module.ROOT_READY
 saved_ready = root_ready.read_bytes()
@@ -795,3 +966,4 @@ case "$mode" in
         exit 2
         ;;
 esac
+printf 'DORADO_SMOKE_PASS mode=%s\n' "$mode"

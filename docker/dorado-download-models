@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -13,16 +14,18 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
 from typing import BinaryIO, Iterable, Sequence
+import uuid
 import zipfile
 
 
-APP_RELEASE = "2.1.2-r2"
-DORADO_VERSION = "2.1.2"
-DORADO_RUNTIME_VERSION = "2.1.2+8b8fc5d"
+APP_RELEASE = "2.2.0-r1"
+DORADO_VERSION = "2.2.0"
+DORADO_RUNTIME_VERSION = "2.2.0+645d4e4"
 CATALOG_PATH = Path("/opt/dorado/share/dorado/model-catalog.json")
 DEFAULT_MODEL_ROOT = Path(f"/model-install/{DORADO_VERSION}")
 INSTALL_MOUNT = Path("/model-install")
@@ -38,8 +41,8 @@ LICENSE_BOUNDARY = (
     "the caller must independently acquire each archive and confirm that this local "
     "import and any intended site reuse are authorized under applicable ONT terms."
 )
-CATALOG_IDENTITY_SHA256 = "823110c79555352cd3dbebcae2cc4ff0c3b82c44442f4d861493266a6e00e796"
-MODEL_NAME_SET_SHA256 = "25033e36fbfdeba21d138ff19e60baf36edfb0d9647cb54450753824af368971"
+CATALOG_IDENTITY_SHA256 = "89b9d64d17e3d577c423faefb365e03914b4a39b23392b4b5a046723bde771e6"
+MODEL_NAME_SET_SHA256 = "4aeaa27253cc556bfec309509df6d12124435d9d129d6165775fc108dfae2945"
 MODEL_ID = re.compile(r"^[A-Za-z0-9_.@+-]+$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 OFFICIAL_MODEL_PREFIX = "https://cdn.oxfordnanoportal.com/software/analysis/dorado/"
@@ -51,10 +54,35 @@ RESOURCE_LICENSE = {
     "software_license_is_not_asserted_to_cover_model_archives": True,
     "taffish_acquisition": "authorized-local-archive-import-only",
 }
+RMTREE_FD_SAFE = shutil.rmtree.avoids_symlink_attacks
 
 
 class InstallError(RuntimeError):
     pass
+
+
+class InstallInterrupted(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+        super().__init__(f"interrupted by signal {signum}")
+
+
+def on_signal(signum, _frame):
+    # The transaction catches BaseException and restores the previous member.
+    # Ignore repeated termination while that bounded rollback is in progress.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise InstallInterrupted(signum)
+
+
+@contextmanager
+def defer_signals():
+    """Record ownership before a pending signal can enter transaction rollback."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 @dataclass(frozen=True)
@@ -98,23 +126,95 @@ def require_safe_regular_or_absent(path: Path, description: str) -> None:
         raise InstallError(f"{description} must be a non-symlink regular file: {path}")
 
 
-def atomic_write(path: Path, content: bytes, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    require_safe_regular_or_absent(path, "metadata target")
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.tmp-", dir=path.parent
-    )
-    temporary = Path(temporary_name)
+def open_directory(path: Path) -> int:
+    """Pin every directory component without following a replacement symlink."""
+    absolute = Path(os.path.abspath(path))
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with os.fdopen(descriptor, "wb") as handle:
+        for name in absolute.parts[1:]:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def directory_identity(path: Path) -> tuple[int, int]:
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise InstallError(f"transaction path is not a real directory: {path}")
+    return metadata.st_dev, metadata.st_ino
+
+
+def move_directory(source: Path, destination: Path) -> None:
+    source_fd = open_directory(source.parent)
+    try:
+        target_fd = open_directory(destination.parent)
+        try:
+            metadata = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise InstallError(f"refusing to move a non-directory transaction path: {source}")
+            os.replace(source.name, destination.name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+        finally:
+            os.close(target_fd)
+    finally:
+        os.close(source_fd)
+
+
+def remove_owned_tree(path: Path, expected: tuple[int, int], parent: tuple[int, int]) -> None:
+    descriptor = open_directory(path.parent)
+    try:
+        metadata = os.fstat(descriptor)
+        if (metadata.st_dev, metadata.st_ino) != parent:
+            raise InstallError(f"transaction parent changed; preserved for recovery: {path}")
+        metadata = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+        if not stat.S_ISDIR(metadata.st_mode) or (metadata.st_dev, metadata.st_ino) != expected:
+            raise InstallError(f"transaction identity changed; refusing cleanup: {path}")
+        # Python's fd-based rmtree rejects directory/symlink substitution while descending.
+        if not RMTREE_FD_SAFE:
+            raise InstallError("fd-safe recursive cleanup is unavailable")
+        shutil.rmtree(path.name, dir_fd=descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def atomic_write(path: Path, content: bytes, mode: int = 0o644) -> None:
+    parent_fd = open_directory(path.parent)
+    temporary_name = f".{path.name}.tmp-{uuid.uuid4().hex}"
+    created = False
+    descriptor = None
+    try:
+        with defer_signals():
+            descriptor = os.open(temporary_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 mode, dir_fd=parent_fd)
+            created = True
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
             os.fchmod(handle.fileno(), mode)
-        require_safe_regular_or_absent(path, "metadata target")
-        os.replace(temporary, path)
+        try:
+            metadata = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(metadata.st_mode):
+                raise InstallError(f"metadata target must be a non-symlink regular file: {path}")
+        with defer_signals():
+            os.replace(temporary_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            created = False
+        os.fsync(parent_fd)
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            if created:
+                os.unlink(temporary_name, dir_fd=parent_fd)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            os.close(parent_fd)
 
 
 def json_bytes(value: object) -> bytes:
@@ -129,7 +229,7 @@ def load_catalog(path: Path = CATALOG_PATH) -> tuple[dict, dict[str, CatalogEntr
     if catalog.get("schema") != "taffish.dorado.model-catalog.v1":
         raise InstallError("packaged model catalog schema is not recognized")
     if catalog.get("dorado_version") != DORADO_VERSION:
-        raise InstallError("packaged model catalog does not match Dorado 2.1.2")
+        raise InstallError("packaged model catalog does not match Dorado 2.2.0")
     if catalog.get("dorado_runtime_version") != DORADO_RUNTIME_VERSION:
         raise InstallError("packaged model catalog runtime identity is inconsistent")
     if catalog.get("app_release") != APP_RELEASE:
@@ -181,7 +281,7 @@ def load_catalog(path: Path = CATALOG_PATH) -> tuple[dict, dict[str, CatalogEntr
                 "url": entry.url,
             }
         )
-    if len(entries) != 153 or catalog.get("model_count") != 153:
+    if len(entries) != 166 or catalog.get("model_count") != 166:
         raise InstallError("packaged model catalog count is inconsistent")
     identity = hashlib.sha256(
         json.dumps(
@@ -276,7 +376,7 @@ def archive_for_entry(
             f"an independently acquired {entry.model_id}.zip"
         )
     archive = archive_dir / f"{entry.model_id}.zip"
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | os.O_NONBLOCK
     flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         source_descriptor = os.open(archive, flags)
@@ -362,6 +462,8 @@ def file_inventory(root: Path) -> list[dict]:
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise InstallError(f"installed model contains an unsupported symlink: {path}")
+        if not (path.is_dir() or path.is_file()):
+            raise InstallError(f"installed model contains a special node: {path}")
         if path.is_file():
             files.append(
                 {
@@ -380,6 +482,8 @@ def shallow_file_inventory(root: Path) -> list[dict]:
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
             raise InstallError(f"installed model contains an unsupported symlink: {path}")
+        if not (path.is_dir() or path.is_file()):
+            raise InstallError(f"installed model contains a special node: {path}")
         if path.is_file():
             files.append(
                 {
@@ -394,22 +498,29 @@ def shallow_file_inventory(root: Path) -> list[dict]:
 
 def set_shared_permissions(root: Path) -> None:
     for current, directories, files in os.walk(root):
-        os.chmod(current, 0o755)
-        for name in directories:
-            path = Path(current) / name
-            if path.is_symlink():
-                raise InstallError(f"shared model contains a symlink: {path}")
-            os.chmod(path, 0o755)
-        for name in files:
-            path = Path(current) / name
-            if path.is_symlink():
-                raise InstallError(f"shared model contains a symlink: {path}")
-            os.chmod(path, 0o644)
+        descriptor = open_directory(Path(current))
+        try:
+            os.fchmod(descriptor, 0o755)
+            for name in directories + files:
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=descriptor)
+                try:
+                    metadata = os.fstat(child)
+                    is_directory = stat.S_ISDIR(metadata.st_mode)
+                    if not (is_directory or stat.S_ISREG(metadata.st_mode)):
+                        raise InstallError(f"shared model contains a special node: {current}/{name}")
+                    os.fchmod(child, 0o755 if is_directory else 0o644)
+                finally:
+                    os.close(child)
+        finally:
+            os.close(descriptor)
 
 
-def verify_shared_permissions(root: Path) -> None:
+def verify_shared_permissions(root: Path, skip_payloads: frozenset[str] = frozenset()) -> None:
     for current, directories, files in os.walk(root):
         current_path = Path(current)
+        if current_path == root:
+            directories[:] = [name for name in directories if name not in skip_payloads]
         if current_path.is_symlink() or stat.S_IMODE(current_path.lstat().st_mode) != 0o755:
             raise InstallError(f"shared model directory mode must be 0755: {current_path}")
         for name in directories:
@@ -484,6 +595,8 @@ def require_safe_control_metadata(
 
 def require_clean_transaction_dir(root: Path) -> None:
     staging = root / CONTROL_DIR / "staging"
+    if not staging.exists():
+        return
     leftovers = sorted(staging.iterdir())
     if leftovers:
         paths = ", ".join(str(path) for path in leftovers)
@@ -510,6 +623,7 @@ def verify_member(
     catalog: dict,
     entries: dict[str, CatalogEntry],
     thorough: bool = True,
+    check_content: bool = True,
 ) -> dict:
     entry = entries.get(model_id)
     if entry is None:
@@ -570,7 +684,7 @@ def verify_member(
     ):
         raise InstallError(f"model manifest archive size mismatch: {model_id}")
     model_root = root / model_id
-    if not model_root.is_dir() or model_root.is_symlink():
+    if check_content and (not model_root.is_dir() or model_root.is_symlink()):
         raise InstallError(f"model directory is missing or unsafe: {model_root}")
     expected_files = manifest.get("files")
     if not isinstance(expected_files, list) or not expected_files:
@@ -600,6 +714,8 @@ def verify_member(
         raise InstallError(f"model manifest file paths are not unique and sorted: {model_id}")
     if manifest.get("installed_bytes") != expected_bytes:
         raise InstallError(f"model manifest byte count is inconsistent: {model_id}")
+    if not check_content:
+        return manifest
     if thorough:
         actual_files = file_inventory(model_root)
         if actual_files != expected_files:
@@ -694,7 +810,7 @@ def rebuild_root_metadata(
         for model_id in model_ids
     ]
     root_ready = root / ROOT_READY
-    root_ready.unlink(missing_ok=True)
+    restore_file(root_ready, None)
     inventory_lines = ["model_id\tarchive_sha256\tinstalled_files\tinstalled_bytes"]
     for member in members:
         inventory_lines.append(
@@ -744,6 +860,7 @@ def verify_root(
     catalog: dict,
     entries: dict[str, CatalogEntry],
     thorough: bool = True,
+    repair_members: frozenset[str] = frozenset(),
 ) -> dict:
     if not root.is_dir() or root.is_symlink():
         raise InstallError(f"model root is missing or unsafe: {root}")
@@ -752,6 +869,7 @@ def verify_root(
     ready_path = root / ROOT_READY
     require_control_layout(root, create=False)
     require_safe_control_metadata(root)
+    require_clean_transaction_dir(root)
     if not all(path.is_file() for path in (manifest_path, inventory_path, ready_path)):
         raise InstallError(f"model root readiness metadata is incomplete: {root}")
     manifest = read_json(manifest_path, "root manifest")
@@ -791,13 +909,21 @@ def verify_root(
     members = manifest.get("members")
     if not isinstance(members, list) or not members or len(members) != manifest.get("member_count"):
         raise InstallError("root manifest has no positive, consistent member inventory")
-    if sorted(members) != public_model_dirs(root):
+    if not all(isinstance(member, str) and MODEL_ID.fullmatch(member) for member in members):
+        raise InstallError("root manifest contains an unsafe model ID")
+    if len(members) != len(set(members)) or members != sorted(members):
+        raise InstallError("root members must be unique and sorted")
+    public = set(public_model_dirs(root))
+    if set(members) - repair_members != public - repair_members:
         raise InstallError("root manifest and installed model directories differ")
-    for model_id in sorted(members):
-        verify_member(root, model_id, catalog, entries, thorough=thorough)
+    metadata = root / CONTROL_DIR / "models"
+    expected_metadata = {member + suffix for member in members for suffix in (".json", ".ready")}
+    if {path.name for path in metadata.iterdir()} != expected_metadata:
+        raise InstallError("root member inventory and control metadata differ")
     expected_lines = ["model_id\tarchive_sha256\tinstalled_files\tinstalled_bytes"]
     for model_id in sorted(members):
-        member = verify_member(root, model_id, catalog, entries, thorough=False)
+        member = verify_member(root, model_id, catalog, entries, thorough=thorough,
+                               check_content=model_id not in repair_members)
         expected_lines.append(
             "\t".join(
                 (
@@ -810,8 +936,24 @@ def verify_root(
         )
     if inventory_path.read_text() != "\n".join(expected_lines) + "\n":
         raise InstallError("root inventory TSV does not match member manifests")
-    verify_shared_permissions(root)
+    # Force only exempts selected payloads, never metadata or another member.
+    verify_shared_permissions(root, skip_payloads=repair_members)
     return manifest
+
+
+def preflight_existing_root(root, catalog, entries, model_id, force):
+    """Adding/replacing a member must not silently bless a damaged old library."""
+    metadata_exists = any((root / name).exists() for name in (ROOT_MANIFEST, ROOT_INVENTORY, ROOT_READY))
+    if metadata_exists:
+        verify_root(root, catalog, entries, thorough=True,
+                    repair_members=frozenset((model_id,)) if force else frozenset())
+        return
+    model_control = root / CONTROL_DIR / "models"
+    if any(model_control.iterdir()):
+        raise InstallError("incomplete existing root metadata; preserve it and import into a new root")
+    untracked = set(public_model_dirs(root))
+    if untracked - ({model_id} if force else set()):
+        raise InstallError("untracked existing members; preserve them and explicitly repair the selected member")
 
 
 def acquire_lock(root: Path) -> BinaryIO:
@@ -839,9 +981,18 @@ def acquire_lock(root: Path) -> BinaryIO:
 
 
 def restore_file(path: Path, previous: bytes | None) -> None:
-    require_safe_regular_or_absent(path, "metadata rollback target")
     if previous is None:
-        path.unlink(missing_ok=True)
+        descriptor = open_directory(path.parent)
+        try:
+            try:
+                metadata = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISREG(metadata.st_mode):
+                raise InstallError(f"metadata rollback target must be a regular file: {path}")
+            os.unlink(path.name, dir_fd=descriptor)
+        finally:
+            os.close(descriptor)
     else:
         atomic_write(path, previous)
 
@@ -860,6 +1011,7 @@ def install_entry(
     require_control_layout(root, create=True)
     require_safe_control_metadata(root, (entry.model_id,))
     require_clean_transaction_dir(root)
+    preflight_existing_root(root, catalog, entries, entry.model_id, force)
     destination_exists = require_real_directory(destination, "existing model path")
     if destination_exists and manifest_path.is_file() and ready_path.is_file() and not force:
         manifest = verify_member(root, entry.model_id, catalog, entries, thorough=True)
@@ -876,19 +1028,31 @@ def install_entry(
     staging_parent = root / CONTROL_DIR / "staging"
     previous_manifest = manifest_path.read_bytes() if manifest_path.exists() else None
     previous_ready = ready_path.read_bytes() if ready_path.exists() else None
+    previous_root = {name: (root / name).read_bytes() if (root / name).exists() else None
+                     for name in (ROOT_MANIFEST, ROOT_INVENTORY, ROOT_READY)}
+    root_identity = directory_identity(root)
+    staging_parent_identity = directory_identity(staging_parent)
+    old_identity = directory_identity(destination) if destination_exists else None
     require_free_space(root, minimum_free_gb, "before local archive import")
 
     staging: Path | None = None
     backup: Path | None = None
     staged_model: Path | None = None
     archive: VerifiedArchive | None = None
+    staging_identity = None
+    replacement_identity = None
     try:
-        staging = Path(
-            tempfile.mkdtemp(prefix=f".{entry.model_id}.stage-", dir=staging_parent)
-        )
+        with defer_signals():
+            staging = Path(tempfile.mkdtemp(prefix=f".{entry.model_id}.stage-", dir=staging_parent))
+            staging_identity = directory_identity(staging)
         archive = archive_for_entry(entry, archive_dir, staging)
         require_free_space(root, minimum_free_gb, "after verified archive snapshot")
+        with zipfile.ZipFile(archive.handle) as bundle:
+            expanded = sum(item.file_size for item in bundle.infolist())
+        if shutil.disk_usage(root).free < expanded + int(minimum_free_gb * 1024**3):
+            raise InstallError("insufficient free space for ZIP expansion and the remaining-space floor")
         staged_model = safe_extract_model(archive, staging, entry.model_id)
+        replacement_identity = directory_identity(staged_model)
         set_shared_permissions(staged_model)
         files = file_inventory(staged_model)
         manifest = build_member_manifest(
@@ -899,14 +1063,11 @@ def install_entry(
             catalog,
         )
         if destination_exists:
-            backup = Path(
-                tempfile.mkdtemp(
-                    prefix=f".{entry.model_id}.backup-", dir=staging_parent
-                )
-            )
-            backup.rmdir()
-            os.replace(destination, backup)
-        os.replace(staged_model, destination)
+            backup = staging_parent / f".{entry.model_id}.backup-{uuid.uuid4().hex}"
+            if backup.exists() or backup.is_symlink():
+                raise InstallError(f"backup path unexpectedly exists: {backup}")
+            move_directory(destination, backup)
+        move_directory(staged_model, destination)
         write_member_metadata(root, entry.model_id, manifest)
         rebuild_root_metadata(root, catalog, entries, thorough=True)
     except BaseException as original_error:
@@ -916,45 +1077,55 @@ def install_entry(
                 archive.close()
             except BaseException as error:
                 rollback_errors.append(f"unable to close verified archive snapshot: {error}")
-        promoted = (
-            staged_model is not None
-            and not staged_model.exists()
-            and destination.exists()
-        )
+        promoted = False
+        if replacement_identity is not None and (destination.exists() or destination.is_symlink()):
+            try:
+                promoted = directory_identity(destination) == replacement_identity
+            except BaseException as error:
+                rollback_errors.append(f"replacement identity cannot be verified: {error}")
         if promoted:
             try:
-                shutil.rmtree(destination)
+                remove_owned_tree(destination, replacement_identity, root_identity)
             except BaseException as error:
                 rollback_errors.append(f"unable to remove failed replacement: {error}")
+        restored = False
         if backup is not None and backup.exists():
             try:
-                os.replace(backup, destination)
+                if directory_identity(backup) != old_identity or directory_identity(root) != root_identity:
+                    raise InstallError("old model backup/root identity changed")
+                move_directory(backup, destination)
+                restored = True
             except BaseException as error:
                 rollback_errors.append(
                     f"unable to restore old model; recovery copy retained at {backup}: "
                     f"{error}"
                 )
-        try:
-            restore_file(manifest_path, previous_manifest)
-            restore_file(ready_path, previous_ready)
-        except BaseException as error:
-            rollback_errors.append(f"unable to restore member metadata: {error}")
-        if not rollback_errors:
+        if promoted or restored:
             try:
-                rebuild_root_metadata(root, catalog, entries, thorough=True)
+                require_control_layout(root)
+                if directory_identity(root) != root_identity:
+                    raise InstallError("root identity changed during rollback")
+                restore_file(manifest_path, previous_manifest)
+                restore_file(ready_path, previous_ready)
+                for name, previous in previous_root.items():
+                    restore_file(root / name, previous)
             except BaseException as error:
-                (root / ROOT_READY).unlink(missing_ok=True)
-                if destination_exists:
-                    rollback_errors.append(f"unable to verify restored model root: {error}")
-        if staging is not None and staging.exists():
+                rollback_errors.append(f"unable to restore previous metadata: {error}")
+        if staging is not None and (staging.exists() or staging.is_symlink()):
             try:
-                shutil.rmtree(staging)
+                if staging_identity is None:
+                    raise InstallError("staging ownership was not recorded; preserve it")
+                remove_owned_tree(staging, staging_identity, staging_parent_identity)
             except BaseException as error:
                 rollback_errors.append(
                     f"unable to remove failed transaction staging at {staging}: {error}"
                 )
         if rollback_errors:
-            (root / ROOT_READY).unlink(missing_ok=True)
+            try:
+                if directory_identity(root) == root_identity:
+                    restore_file(root / ROOT_READY, None)
+            except BaseException as error:
+                rollback_errors.append(f"unable to invalidate readiness safely: {error}")
             raise InstallError(
                 f"installation failed ({original_error}); rollback incomplete: "
                 + "; ".join(rollback_errors)
@@ -970,15 +1141,23 @@ def install_entry(
         (staging, "verified snapshot/extraction staging"),
         (backup, "replaced-model backup"),
     ):
-        if transaction_path is not None and transaction_path.exists():
+        if transaction_path is not None and (transaction_path.exists() or transaction_path.is_symlink()):
             try:
-                shutil.rmtree(transaction_path)
+                expected = staging_identity if transaction_path == staging else old_identity
+                if expected is None:
+                    raise InstallError("transaction ownership was not recorded; preserve it")
+                remove_owned_tree(transaction_path, expected, staging_parent_identity)
             except BaseException as error:
                 cleanup_errors.append(
                     f"unable to remove {description} at {transaction_path}: {error}"
                 )
     if cleanup_errors:
-        (root / ROOT_READY).unlink(missing_ok=True)
+        try:
+            if directory_identity(root) != root_identity:
+                raise InstallError("model root identity changed")
+            restore_file(root / ROOT_READY, None)
+        except BaseException as error:
+            cleanup_errors.append(f"unable to invalidate readiness safely: {error}")
         raise InstallError(
             "model installed but transaction cleanup failed; prepared root was "
             "invalidated: " + "; ".join(cleanup_errors)
@@ -1011,7 +1190,7 @@ def print_plan(
         size = entry.expected_archive_bytes
         print(f"  expected_archive_bytes: {size if size is not None else 'unknown'}")
         if size is None:
-            print("  size_reason: Dorado 2.1.2 catalog does not publish archive sizes")
+            print("  size_reason: Dorado 2.2.0 catalog does not publish archive sizes")
         if archive_dir is not None:
             print(f"  local_archive: {archive_dir / (entry.model_id + '.zip')}")
         else:
@@ -1030,7 +1209,7 @@ def print_inventory(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Import explicitly selected, independently acquired Dorado 2.1.2 "
+            "Import explicitly selected, independently acquired Dorado 2.2.0 "
             "model archives with fixed SHA256, lock, staging, atomic promotion, "
             "manifest inventory, and shared-readable permissions. TAFFISH performs "
             "no model download, and no selector defaults to all."
@@ -1064,6 +1243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = args.model_root.expanduser()
     if not root.is_absolute():
         raise InstallError("--model-root must be an absolute, non-root path")
+    if root.is_symlink() and not root.exists():
+        raise InstallError("--model-root is a dangling symlink; preserve and repair it explicitly")
     root = root.resolve(strict=False)
     if root == Path("/"):
         raise InstallError("--model-root must be an absolute, non-root path")
@@ -1103,7 +1284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.runtime_check:
         if args.model or args.dry_run or args.verify_only or args.force:
             raise InstallError("--runtime-check cannot be combined with another operation")
-        verify_root(root, catalog, entries, thorough=False)
+        verify_root(root, catalog, entries, thorough=True)
         return 0
 
     if args.verify_only:
@@ -1134,7 +1315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     require_install_mount(root)
     os.umask(0o022)
     root.mkdir(parents=True, exist_ok=True)
-    os.chmod(root, 0o755)
+    if stat.S_IMODE(root.lstat().st_mode) != 0o755:
+        raise InstallError("model root must already have shared-safe mode 0755; no existing permissions were changed")
     require_control_layout(root, create=True)
     require_safe_control_metadata(root, tuple(item.model_id for item in selected))
     lock = acquire_lock(root)
@@ -1160,8 +1342,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
     try:
         raise SystemExit(main())
+    except InstallInterrupted as error:
+        print(f"dorado-download-models: interrupted: {error}; inspect any retained recovery path", file=sys.stderr)
+        raise SystemExit(128 + error.signum)
     except (InstallError, OSError, zipfile.BadZipFile) as error:
         print(f"dorado-download-models: error: {error}", file=sys.stderr)
         raise SystemExit(1)

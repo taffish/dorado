@@ -1,0 +1,47 @@
+[package]
+name = "dorado"
+kind = "tool"
+version = "2.2.0"
+release = 1
+license = "Apache-2.0"
+main = "src/main.taf"
+
+[repository]
+url = "https://github.com/taffish/dorado"
+
+[command]
+name = "taf-dorado"
+
+[runtime]
+pipe = true
+command_mode = true
+
+[container]
+image = "ghcr.io/taffish/dorado:2.2.0-r1"
+dockerfile = "docker/Dockerfile"
+build_platforms = "linux/amd64"
+
+[meta]
+domain = "bio"
+categories = ["nanopore", "basecalling", "long-read", "alignment", "variant-calling"]
+keywords = ["dorado", "nanopore", "ont", "pod5", "basecalling", "duplex", "modified-bases", "barcoding", "polish", "smallvar"]
+description = "Oxford Nanopore Dorado 2.2.0 analysis engine and basecaller."
+
+[upstream]
+name = "Dorado"
+type = "github"
+repo = "nanoporetech/dorado"
+homepage = "https://github.com/nanoporetech/dorado"
+release_url = "https://github.com/nanoporetech/dorado/releases/tag/v2.2.0"
+downloads = "https://cdn.oxfordnanoportal.com/software/analysis/dorado-2.2.0-linux-x64.tar.gz; https://github.com/nanoporetech/dorado/archive/refs/tags/v2.2.0.tar.gz"
+version = "2.2.0"
+license = "Oxford Nanopore Technologies PLC Public License v2.0"
+citation = "Oxford Nanopore Technologies. Dorado: Oxford Nanopore's basecaller. https://github.com/nanoporetech/dorado"
+watch = "tags"
+strip_prefix = "v"
+
+[smoke]
+backend = "docker"
+timeout = 300
+exist = ["dorado", "dorado-download-models", "sh", "bash", "curl", "grep", "python3", "sha256sum", "rm", "mkdir", "wc"]
+test = ["dorado --version 2>&1 | grep -Fx '2.2.0+645d4e4' >/dev/null && test -s /opt/dorado/share/licenses/dorado/LICENCE.txt && grep -F 'Research Purposes' /opt/dorado/share/licenses/dorado/LICENCE.txt >/dev/null && grep -F 'claims no redistribution right' /opt/dorado/share/licenses/dorado/MODEL-RESOURCE-NOTICE.txt >/dev/null && curl --version 2>&1 | grep -F 'curl ' >/dev/null", "dorado --help 2>&1 | grep -F 'basecaller' >/dev/null && dorado --help 2>&1 | grep -F 'download' >/dev/null && dorado --help 2>&1 | grep -F 'smallvar' >/dev/null", "dorado basecaller --help 2>&1 | grep -F -- '--device' >/dev/null && dorado download --help 2>&1 | grep -F -- '--model' >/dev/null && dorado download --list-structured 2>/dev/null | grep -F 'simplex_models' >/dev/null && dorado smallvar --help 2>&1 | grep -F -- '--gvcf' >/dev/null && dorado smallvar --help 2>&1 | grep -F -- '--hemizygous-regions' >/dev/null", "/opt/dorado/share/testdata/dorado-smoke.sh help", "/opt/dorado/share/testdata/dorado-smoke.sh licences", "/opt/dorado/share/testdata/dorado-smoke.sh model-contract", "/opt/dorado/share/testdata/dorado-smoke.sh model-fixture", "/opt/dorado/share/testdata/dorado-smoke.sh model-policy", "/opt/dorado/share/testdata/dorado-smoke.sh trim", "/opt/dorado/share/testdata/dorado-smoke.sh aligner"]
