@@ -1,83 +1,28 @@
-# dorado
+# Dorado
 
-Oxford Nanopore Dorado for TAFFISH, packaged from the official Linux x64 binary.
+Dorado converts Oxford Nanopore signal data into sequence reads and can align and summarize those reads.
 
-- App: `dorado` / `taf-dorado`, version `2.2.0-r1`, kind `tool`.
-- Upstream: [Dorado v2.2.0](https://github.com/nanoporetech/dorado/releases/tag/v2.2.0), runtime `2.2.0+645d4e4`.
-- Image: `ghcr.io/taffish/dorado:2.2.0-r1`; native platform: `linux/amd64`.
-- Packaging license: Apache-2.0; upstream license: ONT Public License v2.0.
-- Default command: `dorado`; automatic command mode and standard streams are enabled.
+> If you use TAFFISH in your research, please [cite the TAFFISH paper](https://doi.org/10.1093/bioinformatics/btag825).
+
+**TAFFISH Tool** · `dorado` · `2.2.0-r1` · [Upstream](https://github.com/nanoporetech/dorado) · [TAFFISH Hub](https://taffish.github.io/en/apps/dorado/2.2.0-r1/)
+
+**[Installation](#installation) · [Data and Databases](#data-and-databases) · [Quick Start](#quick-start) · [Usage](#usage) · [Inputs and Outputs](#inputs-and-outputs) · [Technical Details](#technical-details) · [Citation](#license-and-citation)**
 
 ## Installation
 
+New to TAFFISH? [Install TAFFISH](https://github.com/taffish/taffish-docs/blob/main/en/quick-start.en.md#install-taffish) and prepare a supported container backend first.
+
+Container platforms: `linux/amd64`.
+
 ```sh
 taf update
-taf install dorado
+taf install dorado 2.2.0-r1
 ```
 
-## Scope and Release Changes
+## Data and Databases
 
-This image retains the upstream executable and its runtime libraries without
-changing scientific algorithms. It includes `basecaller`, `duplex`, `download`,
-`aligner`, `summary`, `demux`, `trim`, `correct`, `polish`, `smallvar`, and the
-remaining commands shown by upstream help.
-
-Version 2.2.0 adds DNA HAC v6.1 and related modified-base, polish and variant
-models, updated RNA modification models, and revised bacterial polish models.
-It changes smallvar VCF fields/quality calculations, output normalization and
-gVCF handling. Check the upstream release notes before comparing VCF output
-with older releases. `download` now respects `DORADO_MODELS_DIRECTORY`.
-Bundled upstream dependencies include POD5 0.3.49 and HTSlib 1.24.
-
-The official generic Linux archive is x64. Upstream ARM distributions target
-specific NVIDIA Jetson/DGX Spark environments; they are not generic ARM64
-substitutes and are not included here. GPU drivers, NVIDIA container runtime
-configuration, model bundles, reference genomes and sequencing data are not
-included. The package is a CLI, not a GUI/service. MinKNOW is a separate product;
-no desktop, browser or noVNC service is added by this app.
-
-**License change:** Dorado 2.2.0 uses ONT Public License v2.0. Its grant is limited
-to the defined **Research Purposes** and **Nanopore Data**. Review the complete
-[upstream license](https://github.com/nanoporetech/dorado/blob/v2.2.0/LICENCE.txt)
-before use or redistribution. It is not a general permissive software license.
-
-## Usage
-
-```sh
-taf-dorado --help
-taf-dorado -- --help
-taf-dorado dorado basecaller --help
-taf-dorado dorado-download-models --help
-```
-
-`taf-dorado dorado ...` explicitly selects the upstream executable. The `--`
-form passes option-leading arguments to the default executable. This wrapper
-compiles a shell command: paths with spaces passed through it need literal
-single quotes retained inside the argument. Shell redirections are handled by
-your host shell and use ordinary quoting:
-
-```sh
-taf-dorado dorado trim "'reads with spaces.fq'" --sequencing-kit SQK-LSK114 \
-  --emit-fastq > 'trimmed reads.fq'
-taf-dorado dorado aligner "'reference genome.fa'" "'calls with spaces.bam'" > aligned.bam
-taf-dorado dorado summary aligned.bam > summary.tsv
-taf-dorado dorado demux --kit-name SQK-NBD114-24 --output-dir demux calls.bam
-```
-
-Most commands write their primary result to stdout and diagnostics to stderr.
-Demultiplexing and variant calling also have output-directory options. Use
-`COMMAND --help` for upstream input requirements; container packaging does not
-make an arbitrary read/model/reference combination scientifically compatible.
-
-Upstream error-handling boundary: `dorado trim` given a nonexistent input file
-prints the missing-file error but can terminate by signal (exit 139 on the
-tested Linux x64 runtime), rather than returning an ordinary error code. The
-unmodified official binary behaves identically. Depending on the host's core
-dump policy, this can also create a large `core.*` file in the working directory.
-Check input paths before running; the packaging preserves upstream diagnostics
-and the nonzero status, and does not silently delete crash evidence.
-
-## Models and Data
+<details>
+<summary>Models and Data</summary>
 
 References, POD5 files, reads and alignments are project inputs. Models are
 separately acquired reusable resources. This image embeds only the fixed
@@ -94,7 +39,7 @@ its exact ID, type, official CDN URL and source-provided archive SHA256.
 - Resource identity is distinct from app release/build provenance. An older
   version root is not automatically upgraded or adopted.
 
-### Authorized local import
+#### Authorized local import
 
 The helper performs **no network acquisition** and does not redistribute model
 ZIPs. Official download documentation describes acquisition and directory reuse,
@@ -145,7 +90,7 @@ keep-id mapping. These identities are resolved on the host, not hard-coded.
 Caller ZIP retention is an explicit
 administrator decision; the helper does not delete imported source archives.
 
-### Discovery and use
+#### Discovery and use
 
 The first present root wins, in this order:
 
@@ -192,7 +137,7 @@ destination instead of a read-only prepared root. Directly invoking
 `/opt/dorado/bin/dorado` bypasses the policy launcher. This is a reproducibility
 contract, not a container security boundary.
 
-### Space, interruption and recovery
+#### Space, interruption and recovery
 
 The official catalog does not publish archive sizes; dry-run reports `unknown`,
 not a fabricated estimate. Default `--min-free-gb 5` reserves a remaining-space
@@ -225,7 +170,124 @@ empty root** under `/model-install` using `--model-root /model-install/NEWROOT`.
 Verify it, then explicitly point `TAFFISH_DORADO_MODEL_PATH` at the new host root.
 Do not delete ready markers, old backups or locks to bypass validation.
 
-## Backends and Optional GPU
+</details>
+
+## Quick Start
+
+Start with an existing Dorado alignment file named `aligned.bam`. Use a fresh `summary.tsv` path for redirection.
+
+```sh
+taf-dorado-v2.2.0-r1 dorado summary aligned.bam > summary.tsv
+```
+
+Read `summary.tsv` in the working directory for the tabular read summary.
+
+## Usage
+
+```sh
+taf-dorado --help
+taf-dorado -- --help
+taf-dorado dorado basecaller --help
+taf-dorado dorado-download-models --help
+```
+
+`taf-dorado dorado ...` explicitly selects the upstream executable. The `--`
+form passes option-leading arguments to the default executable. This wrapper
+compiles a shell command: paths with spaces passed through it need literal
+single quotes retained inside the argument. Shell redirections are handled by
+your host shell and use ordinary quoting:
+
+```sh
+taf-dorado dorado trim "'reads with spaces.fq'" --sequencing-kit SQK-LSK114 \
+  --emit-fastq > 'trimmed reads.fq'
+taf-dorado dorado aligner "'reference genome.fa'" "'calls with spaces.bam'" > aligned.bam
+taf-dorado dorado summary aligned.bam > summary.tsv
+taf-dorado dorado demux --kit-name SQK-NBD114-24 --output-dir demux calls.bam
+```
+
+Most commands write their primary result to stdout and diagnostics to stderr.
+Demultiplexing and variant calling also have output-directory options. Use
+`COMMAND --help` for upstream input requirements; container packaging does not
+make an arbitrary read/model/reference combination scientifically compatible.
+
+Upstream error-handling boundary: `dorado trim` given a nonexistent input file
+prints the missing-file error but can terminate by signal (exit 139 on the
+tested Linux x64 runtime), rather than returning an ordinary error code. The
+unmodified official binary behaves identically. Depending on the host's core
+dump policy, this can also create a large `core.*` file in the working directory.
+Check input paths before running; the packaging preserves upstream diagnostics
+and the nonzero status, and does not silently delete crash evidence.
+
+### TAFFISH help
+
+```sh
+taf-dorado-v2.2.0-r1 --help
+```
+
+See [this release on TAFFISH Hub](https://taffish.github.io/en/apps/dorado/2.2.0-r1/) for the original help and, where available, structured guides, parameters and command previews.
+
+## Inputs and Outputs
+
+Most Dorado commands send results to standard output and diagnostics to standard error. The BAM summary example redirects only the tabular results, so the diagnostic messages stay separate from the TSV file.
+
+## Technical Details
+
+Release: [v2.2.0-r1](https://github.com/taffish/dorado/tree/v2.2.0-r1) · [Package manifest](https://github.com/taffish/dorado/blob/a597da51167fb96b18fc6b7f4253ba44aa757434/taffish.toml) · Image: `ghcr.io/taffish/dorado:2.2.0-r1`
+
+<details>
+<summary>Package overview</summary>
+
+Oxford Nanopore Dorado for TAFFISH, packaged from the official Linux x64 binary.
+
+- App: `dorado` / `taf-dorado`, version `2.2.0-r1`, kind `tool`.
+- Upstream: [Dorado v2.2.0](https://github.com/nanoporetech/dorado/releases/tag/v2.2.0), runtime `2.2.0+645d4e4`.
+- Image: `ghcr.io/taffish/dorado:2.2.0-r1`; native platform: `linux/amd64`.
+- Packaging license: Apache-2.0; upstream license: ONT Public License v2.0.
+- Default command: `dorado`; automatic command mode and standard streams are enabled.
+
+</details>
+
+<details>
+<summary>Installation notes and alternatives</summary>
+
+```sh
+taf update
+taf install dorado
+```
+
+</details>
+
+<details>
+<summary>Scope and Release Changes</summary>
+
+This image retains the upstream executable and its runtime libraries without
+changing scientific algorithms. It includes `basecaller`, `duplex`, `download`,
+`aligner`, `summary`, `demux`, `trim`, `correct`, `polish`, `smallvar`, and the
+remaining commands shown by upstream help.
+
+Version 2.2.0 adds DNA HAC v6.1 and related modified-base, polish and variant
+models, updated RNA modification models, and revised bacterial polish models.
+It changes smallvar VCF fields/quality calculations, output normalization and
+gVCF handling. Check the upstream release notes before comparing VCF output
+with older releases. `download` now respects `DORADO_MODELS_DIRECTORY`.
+Bundled upstream dependencies include POD5 0.3.49 and HTSlib 1.24.
+
+The official generic Linux archive is x64. Upstream ARM distributions target
+specific NVIDIA Jetson/DGX Spark environments; they are not generic ARM64
+substitutes and are not included here. GPU drivers, NVIDIA container runtime
+configuration, model bundles, reference genomes and sequencing data are not
+included. The package is a CLI, not a GUI/service. MinKNOW is a separate product;
+no desktop, browser or noVNC service is added by this app.
+
+**License change:** Dorado 2.2.0 uses ONT Public License v2.0. Its grant is limited
+to the defined **Research Purposes** and **Nanopore Data**. Review the complete
+[upstream license](https://github.com/nanoporetech/dorado/blob/v2.2.0/LICENCE.txt)
+before use or redistribution. It is not a general permissive software license.
+
+</details>
+
+<details>
+<summary>Backends and Optional GPU</summary>
 
 Docker and Podman automatically receive app-intrinsic `--platform linux/amd64`;
 do not repeat it in user runtime arguments. Compatible ARM hosts may use their
@@ -267,7 +329,10 @@ TAFFISH_APPTAINER_RUN_ARGS="--nv" TAFFISH_CONTAINER_BACKEND=apptainer \
 compatible authorized resources. No production-model or GPU scientific
 validation is claimed by the lightweight packaging acceptance tests.
 
-## Container Contents and Provenance
+</details>
+
+<details>
+<summary>Container Contents and Provenance</summary>
 
 - `/usr/local/bin/dorado`: validation/policy launcher.
 - `/opt/dorado/bin/dorado`: official executable, stripped of unneeded ELF symbols.
@@ -294,7 +359,10 @@ The image does not relicense vendor components. Live Debian package indexes and
 upstream hosting can drift; the Dockerfile explains these rebuild boundaries.
 Checksum mismatches must not be bypassed or silently replaced.
 
-## Validation Boundary
+</details>
+
+<details>
+<summary>Validation Boundary</summary>
 
 Native Linux amd64 acceptance passed on Docker, rootless Podman and Apptainer
 using a SIF exported from the same candidate image. Each manifest command ran
@@ -317,7 +385,13 @@ No large POD5 run, scientific accuracy, GPU inference, model-dependent
 basecalling/polishing/variant-calling result, or model redistribution right is
 claimed. There is no GUI/report surface to validate for this CLI package.
 
+</details>
+
 ## License and Citation
+
+TAFFISH packaging: `Apache-2.0`.
+
+Upstream license information: Oxford Nanopore Technologies PLC Public License v2.0.
 
 TAFFISH packaging is Apache-2.0. Dorado, its models and bundled vendor libraries
 retain their applicable upstream terms; the packaging license does not override
@@ -330,3 +404,7 @@ Suggested upstream repository citation:
 
 [Official documentation](https://software-docs.nanoporetech.com/dorado/latest/)
 and [upstream source](https://github.com/nanoporetech/dorado).
+
+### Citing TAFFISH
+
+Han K et al. [TAFFISH: shell-native command-level reproducibility for bioinformatics](https://doi.org/10.1093/bioinformatics/btag825). *Bioinformatics*. 2026;42(12):btag825.
