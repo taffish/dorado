@@ -8,6 +8,12 @@ Dorado converts Oxford Nanopore signal data into sequence reads and can align an
 
 **[Installation](#installation) · [Data and Databases](#data-and-databases) · [Quick Start](#quick-start) · [Usage](#usage) · [Inputs and Outputs](#inputs-and-outputs) · [Technical Details](#technical-details) · [Citation](#license-and-citation)**
 
+## What's Included
+
+**Dorado 2.2.0** provides `dorado` for Oxford Nanopore data on Linux amd64, with optional NVIDIA GPU support. The upstream license limits use to research purposes and Nanopore data.
+
+Models are separate. Select `dorado-download-models` after the TAFFISH launcher to import local archives offline. The `download` subcommand of `dorado` uses the network and leaves TAFFISH model registration to the user.
+
 ## Installation
 
 New to TAFFISH? [Install TAFFISH](https://github.com/taffish/taffish-docs/blob/main/en/quick-start.en.md#install-taffish) and prepare a supported container backend first.
