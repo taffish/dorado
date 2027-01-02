@@ -2,9 +2,14 @@
 
 Dorado converts Oxford Nanopore signal data into sequence reads and can align and summarize those reads.
 
-> If you use TAFFISH in your research, please [cite the TAFFISH paper](https://doi.org/10.1093/bioinformatics/btag825).
+Dorado is developed by the [Dorado project](https://github.com/nanoporetech/dorado). [TAFFISH](https://taffish.com) maintains this package and its container images.
 
-**TAFFISH Tool** · `dorado` · `2.2.0-r1` · [Upstream](https://github.com/nanoporetech/dorado) · [TAFFISH Hub](https://taffish.github.io/en/apps/dorado/2.2.0-r1/)
+> If you find TAFFISH useful in your research, please [cite our paper](https://doi.org/10.1093/bioinformatics/btag825).
+
+**TAFFISH Tool** · `dorado` · `2.2.0-r1`
+
+📖 **Documentation** — Find installation instructions and package help on [TAFFISH Hub](https://taffish.github.io/en/apps/dorado/2.2.0-r1/).\
+📦 **Container images** — Available on [Docker Hub](https://hub.docker.com/r/taffish/dorado) and [GHCR](https://github.com/taffish/dorado/pkgs/container/dorado).
 
 **[Installation](#installation) · [Data and Databases](#data-and-databases) · [Quick Start](#quick-start) · [Usage](#usage) · [Inputs and Outputs](#inputs-and-outputs) · [Technical Details](#technical-details) · [Citation](#license-and-citation)**
 
